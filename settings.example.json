@@ -1,0 +1,13 @@
+{
+  "subscriptions": {
+    "my-box": "https://example.invalid/config.json"
+  },
+  "site_overrides": {},
+  "output": ".local/downloads",
+  "download": {
+    "workers": 4,
+    "attempts": 5,
+    "timeout": 20,
+    "max_height": 0
+  }
+}
