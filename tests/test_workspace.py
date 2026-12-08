@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 from tvbox_agent.adapters import AppRJAdapter, BttwooAdapter, WenCaiAdapter
 from tvbox_agent.common import Error, HTTP
 from tvbox_agent.jobs import index_episodes
-from tvbox_agent.media import download_file, download_hls, make_playlist
+from tvbox_agent.media import download_file, download_hls, extract_sample, inspect_file, make_playlist
 from tvbox_agent.sources import config_json, normalize_year, number
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -177,6 +177,38 @@ class DownloadTests(unittest.TestCase):
             else:
                 ad_lines.append(line)
         (cls.root / "ad_episode.m3u8").write_text("\n".join(ad_lines) + "\n")
+        # 合成超过 6MB 且 moov 位于文件尾部的 MP4，测试远端 ffprobe/ffmpeg 回退
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1280x720:rate=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440",
+                "-t",
+                "5",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-qp",
+                "4",
+                "-c:a",
+                "aac",
+                "-y",
+                str(cls.root / "tail_moov.mp4"),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        cls.tail_moov = (cls.root / "tail_moov.mp4").read_bytes()
         cls.direct = (cls.root / "original.mp4").read_bytes() + b"\0" * (
             2 * 1024 * 1024
         )
@@ -211,7 +243,10 @@ class DownloadTests(unittest.TestCase):
                 for k, v in (headers or {}).items():
                     self.send_header(k, v)
                 self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.wfile.write(data)
+                except BrokenPipeError:
+                    pass
 
             def do_GET(self):
                 parts = urlsplit(self.path)
@@ -301,6 +336,26 @@ class DownloadTests(unittest.TestCase):
                             },
                             ensure_ascii=False,
                         ).encode()
+                    )
+                if path == "/tail_moov.mp4":
+                    total = len(cls.tail_moov)
+                    value = self.headers.get("Range")
+                    if value and value.startswith("bytes="):
+                        start_s, _, end_s = value[6:].partition("-")
+                        start = int(start_s)
+                        end = int(end_s) if end_s else total - 1
+                        end = min(end, total - 1)
+                        return self.reply(
+                            cls.tail_moov[start : end + 1],
+                            "video/mp4",
+                            206,
+                            {
+                                "Content-Range": f"bytes {start}-{end}/{total}",
+                                "Accept-Ranges": "bytes",
+                            },
+                        )
+                    return self.reply(
+                        cls.tail_moov, "video/mp4", headers={"Accept-Ranges": "bytes"}
                     )
                 if path == "/file.mp4":
                     cls.ranges.append(self.headers.get("Range"))
@@ -545,6 +600,21 @@ class DownloadTests(unittest.TestCase):
             self.assertIn(stopped["status"], {"stopped", "completed", "failed"})
         finally:
             self.offline.discard("/episode0.ts")
+
+    def test_tail_moov_http_inspect_and_sample(self):
+        self.assertGreater(len(self.tail_moov), 6 * 1024 * 1024)
+        http = HTTP({"attempts": 2, "timeout": 3}, proxy="direct")
+        url = self.address + "/tail_moov.mp4"
+        info = inspect_file(http, url, {})
+        self.assertTrue(info["range"])
+        self.assertTrue(
+            any(s["codec_type"] == "video" for s in info.get("sample_streams", []))
+        )
+        self.assertGreater(info.get("sample_duration_seconds", 0), 4.0)
+        sample_dir = self.root / "tail_sample"
+        sampled = extract_sample(http, url, {}, sample_dir, at_seconds=1.0, duration=2.0)
+        self.assertGreater(Path(sampled["frame"]).stat().st_size, 0)
+        self.assertGreater(Path(sampled["audio"]).stat().st_size, 0)
 
 
 class AdapterTests(unittest.TestCase):

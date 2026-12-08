@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import hashlib
 from http.client import IncompleteRead
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -340,9 +341,39 @@ def detect_media_kind(http, address, headers):
     return "file"
 
 
-def run_media(args):
+def _ffmpeg_env(proxy):
+    env = dict(os.environ)
+    for key in (
+        "http_proxy",
+        "https_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+    ):
+        env.pop(key, None)
+    if proxy in (None, "direct"):
+        env["NO_PROXY"] = "*"
+        env["no_proxy"] = "*"
+    elif proxy != "system":
+        env["http_proxy"] = proxy
+        env["https_proxy"] = proxy
+    return env
+
+
+def _ffmpeg_header_args(headers):
+    if not headers:
+        return []
+    return ["-headers", "".join(f"{k}: {v}\r\n" for k, v in headers.items())]
+
+
+def run_media(args, env=None):
     try:
-        result = subprocess.run(args, capture_output=True, text=True, check=False)
+        result = subprocess.run(
+            args, capture_output=True, text=True, check=False, env=env
+        )
     except FileNotFoundError:
         raise Error(f"请安装 {args[0]}") from None
     if result.returncode:
@@ -350,10 +381,11 @@ def run_media(args):
     return result.stdout
 
 
-def probe(path, protocol_whitelist=None):
+def probe(path, protocol_whitelist=None, headers=None, env=None):
     cmd = ["ffprobe", "-v", "error"]
     if protocol_whitelist:
         cmd.extend(["-protocol_whitelist", protocol_whitelist])
+    cmd.extend(_ffmpeg_header_args(headers))
     cmd.extend(
         [
             "-show_entries",
@@ -363,7 +395,7 @@ def probe(path, protocol_whitelist=None):
             str(path),
         ]
     )
-    return json.loads(run_media(cmd))
+    return json.loads(run_media(cmd, env=env))
 
 
 def validate(path, expected, minimum, max_height=0):
@@ -595,6 +627,21 @@ def inspect_file(http, address, headers):
             if info.get("format", {}).get("duration"):
                 result["sample_duration_seconds"] = float(info["format"]["duration"])
         except Error:
+            if ranged:
+                try:
+                    info = probe(
+                        address,
+                        headers=headers,
+                        env=_ffmpeg_env(getattr(http, "proxy", "direct")),
+                    )
+                    result["sample_streams"] = info.get("streams", [])
+                    if info.get("format", {}).get("duration"):
+                        result["sample_duration_seconds"] = float(
+                            info["format"]["duration"]
+                        )
+                    return result
+                except Error:
+                    pass
             result["sample"] = "文件头不足以判断音视频信息，成品验收时再核验"
     return result
 
@@ -844,6 +891,8 @@ def extract_sample(
 
     with tempfile.TemporaryDirectory(prefix="tvbox-sample-") as tmp:
         tmpdir = Path(tmp)
+        media_env = None
+        audio_seek_args = []
         if kind == "hls":
             playlist = hls(http, address, headers, max_height)
             main_sec = max(playlist.sections, key=lambda s: s.duration)
@@ -899,6 +948,8 @@ def extract_sample(
             actual_offset = main_sec.start_offset + picked_start
             discontinuities = playlist.discontinuities
             proto_args = ["-protocol_whitelist", LOCAL_PROTOCOLS]
+            header_args = []
+            input_target = str(source_path)
             info = probe(source_path, protocol_whitelist=LOCAL_PROTOCOLS)
         else:
             chunk = _fetch_part_bytes(
@@ -910,13 +961,32 @@ def extract_sample(
             )
             source_path = tmpdir / "sample.bin"
             source_path.write_bytes(chunk)
-            info = probe(source_path)
-            raw_dur = float((info.get("format") or {}).get("duration") or duration)
-            clip_dur = min(float(duration), max(1.0, raw_dur))
-            seek_in_clip = min(2.0, clip_dur / 2)
-            actual_offset = 0.0
             discontinuities = 0
             proto_args = []
+            try:
+                info = probe(source_path)
+                raw_dur = float((info.get("format") or {}).get("duration") or duration)
+                clip_dur = min(float(duration), max(1.0, raw_dur))
+                seek_in_clip = min(2.0, clip_dur / 2)
+                actual_offset = 0.0
+                header_args = []
+                input_target = str(source_path)
+            except Error:
+                media_env = _ffmpeg_env(getattr(http, "proxy", "direct"))
+                info = probe(address, headers=headers, env=media_env)
+                raw_dur = float((info.get("format") or {}).get("duration") or duration)
+                target = (
+                    float(at_seconds)
+                    if at_seconds is not None
+                    else min(360.0, raw_dur * 0.15)
+                )
+                target = max(0.0, min(target, max(0.0, raw_dur - duration)))
+                clip_dur = min(float(duration), max(1.0, raw_dur - target))
+                seek_in_clip = target + min(2.0, clip_dur / 2)
+                actual_offset = target
+                audio_seek_args = ["-ss", f"{target:.3f}"]
+                header_args = _ffmpeg_header_args(headers)
+                input_target = address
 
         run_media(
             [
@@ -927,16 +997,18 @@ def extract_sample(
                 "error",
                 "-y",
                 *proto_args,
+                *header_args,
                 "-ss",
                 f"{seek_in_clip:.3f}",
                 "-i",
-                str(source_path),
+                input_target,
                 "-frames:v",
                 "1",
                 "-q:v",
                 "3",
                 str(frame_path),
-            ]
+            ],
+            env=media_env,
         )
         run_media(
             [
@@ -947,8 +1019,10 @@ def extract_sample(
                 "error",
                 "-y",
                 *proto_args,
+                *header_args,
+                *audio_seek_args,
                 "-i",
-                str(source_path),
+                input_target,
                 "-vn",
                 "-t",
                 f"{clip_dur:.3f}",
@@ -957,7 +1031,8 @@ def extract_sample(
                 "-b:a",
                 "96k",
                 str(audio_path),
-            ]
+            ],
+            env=media_env,
         )
     return {
         "frame": str(frame_path.resolve()),
