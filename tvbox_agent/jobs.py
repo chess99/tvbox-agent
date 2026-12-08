@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import errno
 import fcntl
 import hashlib
@@ -26,7 +27,7 @@ from .common import (
     write_json,
 )
 from .media import detect_media_kind, download_file, download_hls, run_media
-from .sources import Catalog
+from .sources import Catalog, _format_spans
 
 ID = re.compile(r"^[0-9a-f]{12}$")
 
@@ -156,6 +157,58 @@ def lock(path, wait=False):
             fcntl.flock(file, fcntl.LOCK_UN)
 
 
+def _parse_iso(value):
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _log(text):
+    stamp = datetime.now().strftime("%H:%M:%S")
+    print(f"[{stamp}] {text}", flush=True)
+
+
+def read_log_tail(folder, lines=100):
+    log_file = Path(folder) / "worker.log"
+    if not log_file.is_file():
+        return []
+    try:
+        text = log_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return text.splitlines()[-lines:]
+
+
+def notify_desktop(config, title, message):
+    if (
+        not config.options.get("notify", True)
+        or sys.platform != "darwin"
+        or os.environ.get("TVBOX_NO_NOTIFY") == "1"
+    ):
+        return
+    script_bin = shutil.which("osascript")
+    if not script_bin:
+        return
+    esc = lambda s: str(s).replace("\\", "\\\\").replace('"', '\\"')
+    script = f'display notification "{esc(message)}" with title "{esc(title)}"'
+    try:
+        subprocess.Popen(
+            [script_bin, "-e", script],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
 def summarize(data):
     plan = data["plan"]
     episodes = data.get("episodes", {})
@@ -163,13 +216,18 @@ def summarize(data):
     total = len(planned)
     counts = {"completed": 0, "downloading": 0, "publishing": 0, "failed": 0}
     total_bytes = 0
+    completed_bytes = 0
     stripped_ads = 0
     current = None
+    frac_current = 0.0
     for ep_key, entry in episodes.items():
         st = entry.get("status", "")
         if st in counts:
             counts[st] += 1
-        total_bytes += int(entry.get("size") or entry.get("bytes") or 0)
+        ep_bytes = int(entry.get("size") or entry.get("bytes") or 0)
+        total_bytes += ep_bytes
+        if st == "completed":
+            completed_bytes += ep_bytes
         stripped_ads += int(entry.get("stripped_ad_segments") or 0)
         if st in {"downloading", "publishing"} and current is None:
             current = {
@@ -182,19 +240,81 @@ def summarize(data):
                 "speed_kbps": entry.get("speed_kbps"),
             }
             current = {k: v for k, v in current.items() if v is not None}
+            if st == "publishing":
+                frac_current = 0.98
+            elif entry.get("total_bytes"):
+                frac_current = min(
+                    0.99, (entry.get("bytes") or 0) / max(1, entry["total_bytes"])
+                )
+            elif entry.get("total_parts"):
+                frac_current = min(
+                    0.99, (entry.get("parts") or 0) / max(1, entry["total_parts"])
+                )
     pending = max(0, total - sum(counts.values()))
+
+    status = data.get("status", "")
+    start_ts = _parse_iso(data.get("started_at")) or _parse_iso(plan.get("created"))
+    end_ts = _parse_iso(data.get("finished_at"))
+    if end_ts is None and status not in {"running", "starting"}:
+        end_ts = _parse_iso(data.get("updated"))
+    if start_ts is not None:
+        ref_end = end_ts if end_ts is not None else time.time()
+        elapsed_seconds = round(max(0.0, ref_end - start_ts), 1)
+    else:
+        elapsed_seconds = 0.0
+
+    progress_pct = (
+        round(min(100.0, ((counts["completed"] + frac_current) / total) * 100.0), 1)
+        if total
+        else 0.0
+    )
+    avg_speed_kbps = (
+        round(total_bytes / 1024 / elapsed_seconds, 1)
+        if elapsed_seconds > 0.5 and total_bytes > 0
+        else 0.0
+    )
+
+    estimated_total_bytes = None
+    if counts["completed"] > 0 and completed_bytes > 0:
+        avg_ep_bytes = completed_bytes / counts["completed"]
+        estimated_total_bytes = int(avg_ep_bytes * total)
+    elif current and current.get("total_bytes"):
+        estimated_total_bytes = int(current["total_bytes"] * total)
+
+    eta_seconds = None
+    if status in {"running", "starting"}:
+        speed = (current or {}).get("speed_kbps") or avg_speed_kbps
+        if estimated_total_bytes and speed and speed > 0:
+            remaining_bytes = max(0, estimated_total_bytes - total_bytes)
+            eta_seconds = round(remaining_bytes / 1024 / speed, 1)
+        elif counts["completed"] > 0 and elapsed_seconds > 0:
+            avg_ep_time = elapsed_seconds / (counts["completed"] + frac_current)
+            eta_seconds = round(
+                max(0.0, (total - counts["completed"] - frac_current) * avg_ep_time), 1
+            )
+
     return {
         "total": total,
         **counts,
         "pending": pending,
+        "progress_pct": progress_pct,
         "total_bytes": total_bytes,
+        "estimated_total_bytes": estimated_total_bytes,
+        "elapsed_seconds": elapsed_seconds,
+        "avg_speed_kbps": avg_speed_kbps,
+        "eta_seconds": eta_seconds,
         "stripped_ad_segments": stripped_ads,
         "current": current,
     }
 
 
 def compact_snapshot(data):
-    plan = {k: v for k, v in data["plan"].items() if k != "labels"}
+    plan = {
+        k: v for k, v in data["plan"].items() if k not in {"labels", "episodes"}
+    }
+    raw_eps = data["plan"].get("episodes", [])
+    plan["episode_count"] = len(raw_eps)
+    plan["episodes_range"] = _format_spans(raw_eps)
     pending_or_failed = {
         k: v
         for k, v in data.get("episodes", {}).items()
@@ -204,6 +324,8 @@ def compact_snapshot(data):
         "id": plan["id"],
         "status": data["status"],
         "pid": data.get("pid"),
+        "started_at": data.get("started_at"),
+        "finished_at": data.get("finished_at"),
         "updated": data.get("updated"),
         "error": data.get("error"),
         "summary": summarize(data),
@@ -319,6 +441,30 @@ def digest(path):
     return check.hexdigest()
 
 
+def publish_candidate(candidate, temporary, path):
+    # 同文件系统零拷贝硬链接发布；跨文件系统或 SMB 不支持硬链接时退回临时文件拷贝+改名。
+    try:
+        os.link(candidate, path)
+        return
+    except FileExistsError:
+        raise Error(f"目标文件已存在 {path.name}") from None
+    except OSError as exc:
+        if exc.errno not in {
+            errno.EPERM,
+            errno.EACCES,
+            errno.ENOTSUP,
+            errno.EOPNOTSUPP,
+            errno.EXDEV,
+        }:
+            raise
+    if path.exists():
+        raise Error(f"目标文件已存在 {path.name}")
+    shutil.copyfile(candidate, temporary)
+    if temporary.stat().st_size != candidate.stat().st_size:
+        raise Error("写入目标目录时文件长度不一致")
+    publish(temporary, path)
+
+
 def publish(temporary, path):
     # 同一挂载点上链接是无覆盖发布。SMB 等不支持硬链接时，在输出目录锁内改名。
     try:
@@ -387,6 +533,9 @@ def worker(config, ident):
         state = read_json(folder / "state.json")
         if state["status"] == "completed":
             return
+        now_iso = timestamp()
+        state.setdefault("started_at", now_iso)
+        state.pop("finished_at", None)
         state.update(status="running", pid=os.getpid())
 
         def save():
@@ -397,16 +546,37 @@ def worker(config, ident):
         try:
             with lock(state_root(config) / "output-locks" / f"{output_lock}.lock"):
                 execute(config, plan, folder, output, state, save)
+            state["finished_at"] = timestamp()
+            save()
+            done_count = sum(
+                1 for e in state["episodes"].values() if e.get("status") == "completed"
+            )
+            total_count = len(plan["episodes"])
+            if state["status"] == "completed":
+                notify_desktop(
+                    config,
+                    f"TVBox 下载完成 · {plan['stem']}",
+                    f"全部 {done_count}/{total_count} 集已验证保存",
+                )
+            else:
+                notify_desktop(
+                    config,
+                    f"TVBox 下载异常 · {plan['stem']}",
+                    f"已完成 {done_count}/{total_count} 集，部分分集失败",
+                )
         except StoppedError as exc:
             state["error"] = str(exc)
             state["status"] = "stopped"
+            state["finished_at"] = timestamp()
             save()
-            print(state["error"], flush=True)
+            _log(state["error"])
         except (Error, OSError, ValueError) as exc:
             state["error"] = str(exc)
             state["status"] = "failed"
+            state["finished_at"] = timestamp()
             save()
-            print(state["error"], flush=True)
+            _log(state["error"])
+            notify_desktop(config, f"TVBox 下载失败 · {plan['stem']}", str(exc)[:120])
             raise
 
 
@@ -450,6 +620,7 @@ def attempt_episode(site, options, folder, output, plan, line, episode, n, entry
         else plan["stem"]
     )
     temporary = output / f".{basename}.{plan['id']}.part"
+    ep_started = time.monotonic()
     try:
         if entry.get("status") in {"completed", "publishing"}:
             file = Path(entry["file"])
@@ -462,7 +633,11 @@ def attempt_episode(site, options, folder, output, plan, line, episode, n, entry
                 shutil.rmtree(scratch, ignore_errors=True)
                 return
         entry.clear()
-        entry.update(status="downloading", label=episode["label"])
+        entry.update(
+            status="downloading",
+            label=episode["label"],
+            started_at=timestamp(),
+        )
         save()
 
         def progress(**data):
@@ -518,14 +693,13 @@ def attempt_episode(site, options, folder, output, plan, line, episode, n, entry
             entry["stripped_ad_segments"] = info["stripped_ad_segments"]
             entry["stripped_ad_seconds"] = info["stripped_ad_seconds"]
         save()
-        shutil.copyfile(candidate, temporary)
-        if temporary.stat().st_size != entry["size"]:
-            raise Error("写入目标目录时文件长度不一致")
-        publish(temporary, path)
+        publish_candidate(candidate, temporary, path)
         entry["status"] = "completed"
+        entry["finished_at"] = timestamp()
+        entry["elapsed_seconds"] = round(time.monotonic() - ep_started, 2)
         save()
         shutil.rmtree(scratch, ignore_errors=True)
-        print(f"E{n:02d} 已验证 {path.name}", flush=True)
+        _log(f"E{n:02d} 已验证 {path.name}")
     except StoppedError:
         temporary.unlink(missing_ok=True)
         entry["status"] = "stopped"
@@ -537,8 +711,10 @@ def attempt_episode(site, options, folder, output, plan, line, episode, n, entry
         if entry.get("status") != "publishing" or not Path(entry["file"]).is_file():
             entry["status"] = "failed"
         entry["error"] = str(exc)
+        entry["finished_at"] = timestamp()
+        entry["elapsed_seconds"] = round(time.monotonic() - ep_started, 2)
         save()
-        print(f"E{n:02d} {exc}", flush=True)
+        _log(f"E{n:02d} {exc}")
 
 
 def audit(folder, checksum):

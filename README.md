@@ -35,7 +35,8 @@
     "attempts": 5,
     "timeout": 20,
     "max_height": 0,
-    "strip_ads": true
+    "strip_ads": true,
+    "notify": true
   }
 }
 ~~~
@@ -56,7 +57,25 @@
 - `show` 默认输出精简的线路汇总（集数、范围、缺集/重复集、首尾标签），加 `--full` 查看完整分集列表。
 - `probe` 默认抽查首、中、末集（支持 AES-128 加密 HLS 与 `#EXT-X-MAP`），并检测 `#EXT-X-DISCONTINUITY` 处夹杂的异分辨率/帧率广告段落。下载默认自动剔除已确认的中插广告，加 `--keep-ads` 可保留原清单。
 - `sample` 只下载单集前段数个分片（或文件头），生成 `frame.jpg` 和 12 秒 `audio.mp3`，方便 Agent 用多模态能力直接确认画质、水印及国/粤语配音。
-- `start` 启动脱离终端会话的后台任务；`jobs` 和 `status` 默认返回紧凑进度（含速度与字节数），`status --full` 查看全部单集记录；`stop` 优雅中止，`retry` 恢复，`verify --hash` 复算 SHA-256。
+- `start` 启动脱离终端会话的后台任务；`jobs` 和 `status` 默认返回紧凑进度（含速度、百分比与 ETA），`status --full` 查看全部单集记录；`stop` 优雅中止，`retry` 恢复，`verify --hash` 复算 SHA-256。
+
+## 三层人机协同监控（无需反复轮询 CLI）
+
+1. **零打扰桌面通知（默认开启）**：macOS 下任务全部完成或异常结束时自动发送系统通知（可通过 `download.notify: false` 关闭）。
+2. **本地 Web 控制台（推荐）**：基于 Python 标准库与 SSE 实时推送，支持单集矩阵、实时速率/ETA、日志查看以及停止/重试/校验/打开目录操作：
+
+~~~sh
+./tvbox ui --daemon --open   # 后台启动并打开浏览器（默认 http://127.0.0.1:8765）
+./tvbox ui --status          # 查看控制台状态与地址
+./tvbox ui --stop            # 停止后台控制台
+~~~
+
+3. **终端实时进度条**：适合就在命令行窗口里顺手盯一会儿当前任务：
+
+~~~sh
+./tvbox watch                # 自动追踪当前进行中或最新任务
+./tvbox watch 0123456789ab   # 追踪指定任务
+~~~
 
 ## 站点支持范围与取舍说明
 

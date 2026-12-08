@@ -17,7 +17,7 @@
    - 是否存在 `#EXT-X-DISCONTINUITY` 及 `discontinuity_candidates` 标记的中插广告段落（下载默认自动剔除异分辨率/帧率的短广告段，除非加 `--keep-ads`）。
 4. 若元数据或语言标注存疑（例如“国语”条目实际可能是粤语、存在硬字幕/台标水印等），使用 `./tvbox sample` 抽取关键帧 `frame.jpg` 和短音频 `audio.mp3`，用文件读取工具直接看图听音确认后再做决定。
 5. 人工确认后用 `./tvbox plan` 记录依据（`--review`、预期集数、最短时长），再用 `./tvbox start <id>` 启动后台任务。若用户只要查询则停在候选结果。
-6. `start` 返回后由独立后台进程接管，不随对话结束而退出。用 `./tvbox jobs` 或 `./tvbox status <id>` 查摘要进度（`--full` 看全部分集明细），用 `stop <id>` 中止，用 `retry <id>` 断点续传/复用已下好分片，完成后用 `verify <id> --hash` 核对成品。
+6. `start` 返回后由独立后台进程接管，不随对话结束而退出（macOS 默认在完成或异常时发桌面通知）。用户想可视化盯盘时，可建议运行 `./tvbox ui --daemon --open`（本地 Web 控制台）或 `./tvbox watch`（终端实时进度条）。Agent 侧仍用 `./tvbox jobs` 或 `./tvbox status <id>` 查摘要进度（`--full` 看全部分集明细），用 `stop <id>` 中止，用 `retry <id>` 断点续传/复用已下好分片，完成后用 `verify <id> --hash` 核对成品。
 7. 移入媒体库前先核对最终文件、实际集数、音轨语言和片尾；目标目录已有同名文件时任务会拒绝覆盖。
 
 优先复用现有采集适配器和下载任务。变更后跑 `python3 -B -m unittest discover -s tests -v`。按用户的工作约定审阅暂存差异并完成本地提交。

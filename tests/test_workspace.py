@@ -14,11 +14,14 @@ import tempfile
 import threading
 import time
 import unittest
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
 
+from tvbox_agent import web
 from tvbox_agent.adapters import AppRJAdapter, BttwooAdapter, WenCaiAdapter
-from tvbox_agent.common import Error, HTTP
-from tvbox_agent.jobs import index_episodes
+from tvbox_agent.common import Config, Error, HTTP
+from tvbox_agent.jobs import index_episodes, publish_candidate, summarize
 from tvbox_agent.media import download_file, download_hls, extract_sample, inspect_file, make_playlist
 from tvbox_agent.sources import config_json, normalize_year, number
 
@@ -416,6 +419,7 @@ class DownloadTests(unittest.TestCase):
             check=True,
             capture_output=True,
             text=True,
+            env={**os.environ, "TVBOX_NO_NOTIFY": "1"},
             timeout=20,
         )
         return json.loads(result.stdout)
@@ -781,3 +785,188 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(bt_detail["year"], "2001")
         bt_url, _ = bt.play(bt_detail["lines"][0], bt_detail["lines"][0]["episodes"][0])
         self.assertTrue(bt_url.endswith("/bt.mp4"))
+
+
+class DashboardAndPublishTests(unittest.TestCase):
+    def test_zero_copy_publish_and_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cand = root / "video.mp4"
+            temp = root / ".video.part"
+            dest = root / "final.mp4"
+            cand.write_bytes(b"payload-123")
+            publish_candidate(cand, temp, dest)
+            self.assertEqual(dest.read_bytes(), b"payload-123")
+            self.assertEqual(cand.stat().st_ino, dest.stat().st_ino)
+            with self.assertRaisesRegex(Error, "目标文件已存在"):
+                publish_candidate(cand, temp, dest)
+
+    def test_summarize_timing_and_eta(self):
+        running_data = {
+            "status": "running",
+            "started_at": "2026-12-08T18:00:00+00:00",
+            "updated": "2026-12-08T18:05:00+00:00",
+            "plan": {
+                "id": "0123456789ab",
+                "created": "2026-12-08T18:00:00+00:00",
+                "episodes": [1, 2, 3, 4],
+            },
+            "episodes": {
+                "1": {"status": "completed", "size": 1024 * 1024 * 100},
+                "2": {
+                    "status": "downloading",
+                    "bytes": 1024 * 1024 * 50,
+                    "total_bytes": 1024 * 1024 * 100,
+                    "speed_kbps": 10240.0,
+                },
+            },
+        }
+        s_run = summarize(running_data)
+        self.assertEqual(s_run["progress_pct"], 37.5)
+        self.assertIsNotNone(s_run["eta_seconds"])
+        self.assertGreater(s_run["eta_seconds"], 0)
+
+        done_data = {
+            "status": "completed",
+            "started_at": "2026-12-08T18:00:00+00:00",
+            "finished_at": "2026-12-08T18:01:40+00:00",
+            "updated": "2026-12-08T18:01:40+00:00",
+            "plan": {
+                "id": "0123456789ab",
+                "created": "2026-12-08T18:00:00+00:00",
+                "episodes": [1, 2],
+            },
+            "episodes": {
+                "1": {"status": "completed", "size": 1024 * 1000},
+                "2": {"status": "completed", "size": 1024 * 1000},
+            },
+        }
+        s_done = summarize(done_data)
+        self.assertEqual(s_done["progress_pct"], 100.0)
+        self.assertEqual(s_done["elapsed_seconds"], 100.0)
+        self.assertEqual(s_done["avg_speed_kbps"], 20.0)
+        self.assertIsNone(s_done["eta_seconds"])
+
+    def test_web_dashboard_api_sse_and_csrf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "settings.json"
+            out_dir = root / "downloads" / "测试剧 (2026)"
+            out_dir.mkdir(parents=True)
+            ep_file = out_dir / "测试剧 (2026).mp4"
+            ep_file.write_bytes(b"abc123")
+            job_id = "abcdef012345"
+            job_dir = root / "jobs" / job_id
+            job_dir.mkdir(parents=True)
+            (job_dir / "plan.json").write_text(
+                json.dumps(
+                    {
+                        "id": job_id,
+                        "created": "2026-12-08T18:00:00+00:00",
+                        "site": "test/demo",
+                        "video": "1",
+                        "line": 1,
+                        "line_name": "线路1",
+                        "expected_episodes": 1,
+                        "episodes": [1],
+                        "labels": {"1": "第1集"},
+                        "stem": "测试剧 (2026)",
+                        "output": str(out_dir),
+                        "min_seconds": 60,
+                        "max_height": 0,
+                        "strip_ads": True,
+                        "review": "确认版本",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (job_dir / "state.json").write_text(
+                json.dumps(
+                    {
+                        "status": "completed",
+                        "started_at": "2026-12-08T18:00:00+00:00",
+                        "finished_at": "2026-12-08T18:00:10+00:00",
+                        "updated": "2026-12-08T18:00:10+00:00",
+                        "episodes": {
+                            "1": {
+                                "status": "completed",
+                                "label": "第1集",
+                                "file": str(ep_file),
+                                "size": 6,
+                                "sha256": hashlib.sha256(b"abc123").hexdigest(),
+                                "duration_seconds": 120.0,
+                                "streams": [],
+                            }
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (job_dir / "worker.log").write_text("[02:00:10] E01 已验证\n", encoding="utf-8")
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "subscriptions": {},
+                        "state": str(root / "jobs"),
+                        "output": str(root / "downloads"),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = Config.load(cfg_path)
+            srv = web.create_server(cfg, "127.0.0.1", 0)
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            opener = build_opener(ProxyHandler({}))
+            try:
+                with opener.open(Request(base + "/"), timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertIn(b"TVBox Agent", r.read())
+
+                with opener.open(Request(base + "/api/overview"), timeout=5) as r:
+                    ov = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(ov["meta"]["media_proxy"], "direct")
+                self.assertEqual(ov["jobs"][0]["id"], job_id)
+
+                with opener.open(Request(base + f"/api/jobs/{job_id}"), timeout=5) as r:
+                    detail = json.loads(r.read().decode("utf-8"))
+                self.assertIn("E01 已验证", detail["log_tail"][0])
+
+                with opener.open(Request(base + "/api/events"), timeout=5) as r:
+                    self.assertIn("text/event-stream", r.headers.get("Content-Type", ""))
+                    event_line = r.readline().decode("utf-8")
+                    data_line = r.readline().decode("utf-8")
+                    self.assertEqual(event_line.strip(), "event: overview")
+                    payload = json.loads(data_line.removeprefix("data: "))
+                    self.assertEqual(payload["stats"]["completed"], 1)
+
+                verify_req = Request(
+                    base + f"/api/jobs/{job_id}/verify",
+                    data=b'{"hash": true}',
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(verify_req, timeout=5) as r:
+                    v_res = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(v_res["complete"])
+
+                evil_req = Request(
+                    base + f"/api/jobs/{job_id}/stop",
+                    data=b"{}",
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": "https://evil.example",
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx:
+                    opener.open(evil_req, timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+                ctx.exception.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=3)

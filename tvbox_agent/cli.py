@@ -8,9 +8,10 @@ import json
 from pathlib import Path
 import shutil
 import sys
+import time
 from urllib.request import getproxies
 
-from . import jobs
+from . import jobs, web
 from .common import Config, DEFAULT_CONFIG, Error, ROOT, filename
 from .media import detect_media_kind, extract_sample, inspect_file, inspect_hls
 from .sources import Catalog, summarize_line
@@ -72,6 +73,21 @@ def parser():
             cmd.add_argument("--hash", action="store_true", help="逐文件复算 SHA-256")
 
     sub.add_parser("jobs", help="查看本地任务摘要")
+    watch_cmd = sub.add_parser("watch", help="实时刷新查看任务进度")
+    watch_cmd.add_argument("id", nargs="?", help="任务 ID，默认监控当前进行中或最新任务")
+    watch_cmd.add_argument("--interval", type=float, default=1.0, help="刷新间隔秒数")
+
+    ui_cmd = sub.add_parser("ui", help="启动本地 Web 监控控制台")
+    ui_cmd.add_argument("--host", default="127.0.0.1")
+    ui_cmd.add_argument("--port", type=int, default=8765)
+    ui_cmd.add_argument("--daemon", action="store_true", help="后台常驻启动")
+    ui_cmd.add_argument("--open", action="store_true", help="启动后在浏览器打开")
+    ui_cmd.add_argument("--stop", action="store_true", help="停止后台 Web 控制台")
+    ui_cmd.add_argument("--status", action="store_true", help="查看后台 Web 控制台状态")
+
+    ui_srv = sub.add_parser("_ui_server")
+    ui_srv.add_argument("--host", default="127.0.0.1")
+    ui_srv.add_argument("--port", type=int, default=8765)
     return cli
 
 
@@ -203,6 +219,89 @@ def examine(config, args):
     }
 
 
+def _fmt_bytes(value):
+    val = float(value or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024 or unit == "TB":
+            return f"{val:.2f} {unit}" if unit in {"MB", "GB", "TB"} else f"{int(val)} {unit}"
+        val /= 1024
+    return f"{val:.2f} TB"
+
+
+def _fmt_dur(seconds):
+    if seconds is None:
+        return "--"
+    sec = max(0, int(round(seconds)))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h{m:02d}m"
+    if m:
+        return f"{m}m{s:02d}s"
+    return f"{s}s"
+
+
+def _pick_watch_id(config):
+    parent = jobs.state_root(config)
+    candidates = []
+    if parent.is_dir():
+        for folder in parent.glob("*"):
+            if (folder / "plan.json").is_file():
+                snap = jobs.snapshot(folder)
+                candidates.append(snap)
+    if not candidates:
+        raise Error("当前没有本地任务")
+    candidates.sort(
+        key=lambda s: (
+            0 if s["status"] in {"running", "starting"} else 1,
+            -(jobs._parse_iso(s["plan"].get("created")) or 0.0),
+        )
+    )
+    return candidates[0]["plan"]["id"]
+
+
+def watch_job(config, ident, interval):
+    if interval < 0.2:
+        raise Error("--interval 不能小于 0.2 秒")
+    target = ident or _pick_watch_id(config)
+    folder = jobs.work_dir(config, target)
+    tty = sys.stdout.isatty()
+    try:
+        while True:
+            snap = jobs.snapshot(folder)
+            s = jobs.summarize(snap)
+            pct = s["progress_pct"]
+            bar_w = 24
+            filled = int(round(bar_w * pct / 100.0))
+            bar = "█" * filled + "░" * (bar_w - filled)
+            cur = s.get("current") or {}
+            spd = cur.get("speed_kbps") or s.get("avg_speed_kbps") or 0
+            spd_str = f"{spd / 1024:.1f} MB/s" if spd >= 1024 else f"{spd:.0f} KB/s"
+            cur_ep = f"E{cur['episode']:02d}" if "episode" in cur else "-"
+            line = (
+                f"[{snap['plan']['stem']}] {snap['status']} |{bar}| "
+                f"{s['completed']}/{s['total']} ({pct:.1f}%) · {cur_ep} · "
+                f"{_fmt_bytes(s['total_bytes'])} · {spd_str} · "
+                f"用时 {_fmt_dur(s['elapsed_seconds'])} 剩 {_fmt_dur(s['eta_seconds'])}"
+            )
+            if tty:
+                sys.stdout.write(f"\r\033[K{line}")
+                sys.stdout.flush()
+            else:
+                print(line, flush=True)
+            if snap["status"] in {"completed", "failed", "stopped", "interrupted"}:
+                if tty:
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                return None
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        if tty:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+        return None
+
+
 def dispatch(args):
     if args.command == "init":
         args.config.parent.mkdir(parents=True, exist_ok=True)
@@ -285,6 +384,24 @@ def dispatch(args):
     if args.command == "_worker":
         jobs.worker(config, args.id)
         return None
+    if args.command == "_ui_server":
+        web.ui_run_foreground(config, args.host, args.port)
+        return None
+    if args.command == "ui":
+        if args.status:
+            return web.ui_status(config)
+        if args.stop:
+            return web.ui_stop_daemon(config)
+        if args.daemon:
+            return web.ui_start_daemon(
+                config, args.host, args.port, open_browser=args.open
+            )
+        web.ui_run_foreground(
+            config, args.host, args.port, open_browser=args.open
+        )
+        return None
+    if args.command == "watch":
+        return watch_job(config, args.id, args.interval)
     folder = jobs.work_dir(config, args.id)
     if args.command == "status":
         snap = jobs.snapshot(folder)

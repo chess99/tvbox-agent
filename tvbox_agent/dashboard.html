@@ -1,0 +1,888 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TVBox Agent · 下载控制台</title>
+<style>
+  :root {
+    --bg: #f5f7fb;
+    --surface: #ffffff;
+    --surface-2: #f0f3f8;
+    --border: #e2e7f0;
+    --text: #111827;
+    --muted: #64748b;
+    --accent: #2563eb;
+    --accent-soft: rgba(37, 99, 235, 0.12);
+    --ok: #059669;
+    --ok-soft: rgba(5, 150, 105, 0.13);
+    --warn: #d97706;
+    --warn-soft: rgba(217, 119, 6, 0.14);
+    --err: #dc2626;
+    --err-soft: rgba(220, 38, 38, 0.12);
+    --indigo: #4f46e5;
+    --indigo-soft: rgba(79, 70, 229, 0.13);
+    --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b0f17;
+      --surface: #131924;
+      --surface-2: #1b2332;
+      --border: #263145;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --accent-soft: rgba(59, 130, 246, 0.18);
+      --ok: #10b981;
+      --ok-soft: rgba(16, 185, 129, 0.16);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.18);
+      --err: #ef4444;
+      --err-soft: rgba(239, 68, 68, 0.18);
+      --indigo: #818cf8;
+      --indigo-soft: rgba(129, 140, 248, 0.18);
+      --shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+  }
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 20px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 16px;
+    letter-spacing: -0.01em;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--surface-2);
+    color: var(--muted);
+    border: 1px solid var(--border);
+  }
+  .badge.ok { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+  .badge.run { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+  .badge.warn { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+  .badge.err { background: var(--err-soft); color: var(--err); border-color: transparent; }
+  .badge.pub { background: var(--indigo-soft); color: var(--indigo); border-color: transparent; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .pulse { animation: pulse 1.6s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .header-stats {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    font-size: 13px;
+    color: var(--muted);
+    flex-wrap: wrap;
+  }
+  .header-stats strong { color: var(--text); font-weight: 600; }
+
+  main {
+    display: grid;
+    grid-template-columns: 330px minmax(0, 1fr);
+    gap: 18px;
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 18px 20px 36px;
+    align-items: start;
+  }
+  @media (max-width: 900px) {
+    main { grid-template-columns: 1fr; }
+  }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+  }
+  .sidebar {
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .filters {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .filter-btn {
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--muted);
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .filter-btn.active {
+    background: var(--accent);
+    color: #fff;
+    border-color: var(--accent);
+  }
+  .job-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .job-card {
+    text-align: left;
+    width: 100%;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    border-radius: 10px;
+    padding: 11px 12px;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .job-card:hover { background: var(--surface-2); }
+  .job-card.selected {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .job-card-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .job-title {
+    font-weight: 600;
+    font-size: 14px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .job-meta {
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 6px;
+  }
+  .progress-track {
+    width: 100%;
+    height: 6px;
+    background: var(--surface-2);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%;
+    background: var(--accent);
+    border-radius: 999px;
+    transition: width 0.25s ease;
+  }
+  .progress-fill.ok { background: var(--ok); }
+  .progress-fill.err { background: var(--err); }
+
+  .stage {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .detail-head {
+    padding: 16px 18px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 14px;
+  }
+  .detail-title {
+    font-size: 20px;
+    font-weight: 700;
+    margin: 0 0 6px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .detail-sub {
+    font-size: 13px;
+    color: var(--muted);
+    line-height: 1.5;
+    word-break: break-all;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  button.btn {
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button.btn:hover:not(:disabled) { filter: brightness(0.95); }
+  button.btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.btn.danger { background: var(--err-soft); color: var(--err); border-color: transparent; }
+  button.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 720px) {
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .kpi {
+    padding: 14px 16px;
+  }
+  .kpi-label {
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .kpi-val {
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .kpi-sub {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 4px;
+  }
+
+  .section {
+    padding: 14px 18px;
+  }
+  .section-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    margin: 0 0 10px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .banner {
+    padding: 10px 14px;
+    border-radius: 10px;
+    font-size: 13px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+  }
+  .banner.ok { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+  .banner.err { background: var(--err-soft); color: var(--err); border-color: transparent; }
+
+  .ep-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(60px, 1fr));
+    gap: 7px;
+  }
+  .ep-tile {
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--muted);
+    border-radius: 8px;
+    padding: 7px 4px;
+    font-size: 12px;
+    font-weight: 600;
+    text-align: center;
+    cursor: pointer;
+  }
+  .ep-tile.completed { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+  .ep-tile.downloading { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+  .ep-tile.publishing { background: var(--indigo-soft); color: var(--indigo); border-color: var(--indigo); }
+  .ep-tile.failed { background: var(--err-soft); color: var(--err); border-color: transparent; }
+  .ep-tile.stopped { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+  .ep-tile.selected { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+  .inspector {
+    margin-top: 12px;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: var(--surface-2);
+    font-size: 13px;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 8px 14px;
+  }
+  .inspector-item span { display: block; font-size: 11px; color: var(--muted); }
+  .inspector-item strong { font-weight: 600; word-break: break-all; }
+
+  pre.log-box {
+    margin: 0;
+    padding: 12px;
+    border-radius: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    max-height: 260px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .empty {
+    padding: 40px 20px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>TVBox Agent</span>
+    <span id="conn-badge" class="badge"><span class="dot"></span><span id="conn-text">连接中</span></span>
+    <span id="proxy-badge" class="badge"></span>
+  </div>
+  <div id="header-stats" class="header-stats"></div>
+</header>
+
+<main>
+  <aside class="panel sidebar">
+    <div id="filters" class="filters"></div>
+    <div id="job-list" class="job-list"></div>
+  </aside>
+  <section id="stage" class="stage">
+    <div class="panel empty">正在加载任务队列…</div>
+  </section>
+</main>
+
+<script>
+(() => {
+  const STATUS_META = {
+    running: { label: "下载中", cls: "run", pulse: true },
+    starting: { label: "启动中", cls: "run", pulse: true },
+    completed: { label: "已完成", cls: "ok", pulse: false },
+    failed: { label: "失败", cls: "err", pulse: false },
+    interrupted: { label: "已中断", cls: "warn", pulse: false },
+    stopped: { label: "已停止", cls: "warn", pulse: false },
+    planned: { label: "待启动", cls: "", pulse: false },
+  };
+  const FILTERS = [
+    ["all", "全部"],
+    ["active", "进行中"],
+    ["completed", "已完成"],
+    ["issue", "异常"],
+  ];
+
+  const state = {
+    overview: null,
+    filter: "all",
+    selectedId: null,
+    selectedEp: null,
+    detail: null,
+    detailUpdated: null,
+    logOpen: null,
+    banner: null,
+    busy: false,
+  };
+
+  function el(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === "className") node.className = v;
+        else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
+        else if (k === "disabled") node.disabled = Boolean(v);
+        else node.setAttribute(k, String(v));
+      }
+    }
+    for (const child of children.flat()) {
+      if (child === null || child === undefined || child === false) continue;
+      node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+    }
+    return node;
+  }
+
+  function fmtBytes(bytes) {
+    if (!bytes) return "0 B";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let val = Number(bytes), idx = 0;
+    while (val >= 1024 && idx < units.length - 1) { val /= 1024; idx++; }
+    return `${val.toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`;
+  }
+
+  function fmtSpeed(kbps) {
+    if (!kbps) return "—";
+    return kbps >= 1024 ? `${(kbps / 1024).toFixed(1)} MB/s` : `${Math.round(kbps)} KB/s`;
+  }
+
+  function fmtDur(sec) {
+    if (sec === null || sec === undefined) return "—";
+    sec = Math.max(0, Math.round(Number(sec)));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${s}s`;
+    return `${s}s`;
+  }
+
+  function statusBadge(status) {
+    const meta = STATUS_META[status] || { label: status || "未知", cls: "", pulse: false };
+    return el("span", { className: `badge ${meta.cls}` },
+      el("span", { className: `dot${meta.pulse ? " pulse" : ""}` }),
+      meta.label
+    );
+  }
+
+  function setConn(text, cls) {
+    const badge = document.getElementById("conn-badge");
+    badge.className = `badge ${cls}`;
+    document.getElementById("conn-text").textContent = text;
+  }
+
+  function renderHeader() {
+    const ov = state.overview;
+    if (!ov) return;
+    const pBadge = document.getElementById("proxy-badge");
+    const mp = ov.meta.media_proxy;
+    pBadge.className = mp === "direct" ? "badge ok" : "badge warn";
+    pBadge.textContent = mp === "direct" ? "直连无代理" : `媒体代理: ${mp}`;
+
+    const stats = document.getElementById("header-stats");
+    stats.replaceChildren(
+      el("span", null, "进行中 ", el("strong", null, String(ov.stats.active))),
+      el("span", null, "已完成 ", el("strong", null, String(ov.stats.completed))),
+      el("span", null, "总数据 ", el("strong", null, fmtBytes(ov.stats.total_bytes))),
+      ov.stats.current_speed_kbps > 0
+        ? el("span", null, "实时速率 ", el("strong", null, fmtSpeed(ov.stats.current_speed_kbps)))
+        : null
+    );
+  }
+
+  function filteredJobs() {
+    const jobs = (state.overview && state.overview.jobs) || [];
+    if (state.filter === "active") return jobs.filter(j => j.status === "running" || j.status === "starting");
+    if (state.filter === "completed") return jobs.filter(j => j.status === "completed");
+    if (state.filter === "issue") return jobs.filter(j => ["failed", "interrupted", "stopped"].includes(j.status));
+    return jobs;
+  }
+
+  function renderSidebar() {
+    const filtersEl = document.getElementById("filters");
+    filtersEl.replaceChildren(...FILTERS.map(([key, label]) =>
+      el("button", {
+        className: `filter-btn${state.filter === key ? " active" : ""}`,
+        onClick: () => { state.filter = key; renderSidebar(); }
+      }, label)
+    ));
+
+    const listEl = document.getElementById("job-list");
+    const jobs = filteredJobs();
+    if (!jobs.length) {
+      listEl.replaceChildren(el("div", { className: "empty" }, "当前筛选下暂无任务"));
+      return;
+    }
+    listEl.replaceChildren(...jobs.map(job => {
+      const s = job.summary;
+      const pct = s.progress_pct || 0;
+      const fillCls = job.status === "completed" ? "ok" : job.status === "failed" ? "err" : "";
+      const rightMeta = (job.status === "running" && s.current && s.current.speed_kbps)
+        ? `${fmtSpeed(s.current.speed_kbps)} · 剩 ${fmtDur(s.eta_seconds)}`
+        : `${fmtBytes(s.total_bytes)} · ${fmtDur(s.elapsed_seconds)}`;
+      return el("button", {
+        className: `job-card${job.id === state.selectedId ? " selected" : ""}`,
+        onClick: () => selectJob(job.id),
+      },
+        el("div", { className: "job-card-top" },
+          el("span", { className: "job-title" }, job.stem),
+          statusBadge(job.status)
+        ),
+        el("div", { className: "progress-track" },
+          el("div", { className: `progress-fill ${fillCls}`, style: `width:${pct}%` })
+        ),
+        el("div", { className: "job-meta" },
+          el("span", null, `${job.site} · ${s.completed}/${s.total} 集 (${pct}%)`),
+          el("span", null, rightMeta)
+        )
+      );
+    }));
+  }
+
+  async function postAction(path, body) {
+    state.busy = true;
+    renderStage();
+    try {
+      const res = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : "{}",
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  async function selectJob(id) {
+    if (!id) return;
+    if (state.selectedId !== id) {
+      state.selectedId = id;
+      state.selectedEp = null;
+      state.banner = null;
+      state.logOpen = null;
+    }
+    renderSidebar();
+    await loadDetail(id);
+  }
+
+  async function loadDetail(id) {
+    try {
+      const res = await fetch(`/api/jobs/${encodeURIComponent(id)}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "加载详情失败");
+      if (state.selectedId === id) {
+        state.detail = data;
+        state.detailUpdated = `${data.status}|${data.updated}|${data.summary.completed}|${data.summary.total_bytes}`;
+        if (state.logOpen === null) {
+          state.logOpen = ["failed", "interrupted", "stopped"].includes(data.status);
+        }
+        renderStage();
+      }
+    } catch (err) {
+      state.banner = { kind: "err", text: err.message };
+      renderStage();
+    }
+  }
+
+  function renderInspector(epNum, epData) {
+    const items = [
+      ["分集", `E${String(epNum).padStart(2, "0")}${epData.label ? ` (${epData.label})` : ""}`],
+      ["状态", (STATUS_META[epData.status] || { label: epData.status || "待下载" }).label],
+    ];
+    if (epData.size) items.push(["文件大小", fmtBytes(epData.size)]);
+    else if (epData.bytes) items.push(["已下载", `${fmtBytes(epData.bytes)}${epData.total_bytes ? " / " + fmtBytes(epData.total_bytes) : ""}`]);
+    if (epData.duration_seconds) items.push(["实际时长", `${fmtDur(epData.duration_seconds)} (${epData.duration_seconds.toFixed(1)}s)`]);
+    if (epData.elapsed_seconds !== undefined) items.push(["耗时", fmtDur(epData.elapsed_seconds)]);
+    if (epData.streams && epData.streams.length) {
+      const vs = epData.streams.find(s => s.codec_type === "video");
+      const as = epData.streams.find(s => s.codec_type === "audio");
+      const vStr = vs ? `${vs.width || "?"}x${vs.height || "?"} ${vs.codec_name || ""}` : "";
+      const aStr = as ? `${as.codec_name || ""}` : "";
+      items.push(["音视频流", [vStr, aStr].filter(Boolean).join(" / ")]);
+    }
+    if (epData.stripped_ad_segments) {
+      items.push(["已剔除广告", `${epData.stripped_ad_segments} 段 (${epData.stripped_ad_seconds || 0}s)`]);
+    }
+    if (epData.sha256) items.push(["SHA-256", `${epData.sha256.slice(0, 16)}…`]);
+    if (epData.file) items.push(["文件路径", epData.file]);
+    if (epData.error) items.push(["错误信息", epData.error]);
+
+    return el("div", { className: "inspector" },
+      ...items.map(([k, v]) => el("div", { className: "inspector-item" }, el("span", null, k), el("strong", null, String(v))))
+    );
+  }
+
+  function renderStage() {
+    const stage = document.getElementById("stage");
+    const d = state.detail;
+    if (!state.selectedId || !d) {
+      const hasJobs = state.overview && state.overview.jobs && state.overview.jobs.length > 0;
+      stage.replaceChildren(el("div", { className: "panel empty" },
+        hasJobs ? "请在左侧选择一个任务查看详情" : "当前还没有下载任务，请先使用 ./tvbox plan 与 ./tvbox start 创建任务。"
+      ));
+      return;
+    }
+
+    const plan = d.plan;
+    const sum = d.summary;
+    const active = d.status === "running" || d.status === "starting";
+    const resumable = ["failed", "interrupted", "stopped", "planned"].includes(d.status);
+
+    const actions = [
+      el("button", {
+        className: "btn",
+        disabled: state.busy,
+        onClick: async () => {
+          try {
+            await postAction(`/api/jobs/${d.id}/open`);
+            state.banner = { kind: "ok", text: "已在系统文件管理器中打开输出目录" };
+          } catch (e) {
+            state.banner = { kind: "err", text: e.message };
+          }
+          renderStage();
+        }
+      }, "打开目录")
+    ];
+    if (active) {
+      actions.push(el("button", {
+        className: "btn danger",
+        disabled: state.busy,
+        onClick: async () => {
+          try {
+            await postAction(`/api/jobs/${d.id}/stop`);
+            state.banner = { kind: "ok", text: "已发送停止信号" };
+            await refreshAll();
+          } catch (e) { state.banner = { kind: "err", text: e.message }; renderStage(); }
+        }
+      }, "停止任务"));
+    }
+    if (resumable) {
+      actions.push(el("button", {
+        className: "btn primary",
+        disabled: state.busy,
+        onClick: async () => {
+          try {
+            await postAction(`/api/jobs/${d.id}/retry`);
+            state.banner = { kind: "ok", text: "已启动后台任务恢复下载" };
+            await refreshAll();
+          } catch (e) { state.banner = { kind: "err", text: e.message }; renderStage(); }
+        }
+      }, d.status === "planned" ? "启动任务" : "继续 / 重试"));
+    }
+    if (sum.completed > 0) {
+      actions.push(el("button", {
+        className: "btn",
+        disabled: state.busy,
+        onClick: async () => {
+          try {
+            const res = await postAction(`/api/jobs/${d.id}/verify`, { hash: false });
+            state.banner = {
+              kind: res.complete ? "ok" : "err",
+              text: res.complete ? `快速校验通过：全部 ${res.checked} 集文件完整` : `校验未通过：已核对 ${res.checked} 集`
+            };
+          } catch (e) { state.banner = { kind: "err", text: e.message }; }
+          renderStage();
+        }
+      }, "校验成品"));
+      actions.push(el("button", {
+        className: "btn",
+        disabled: state.busy,
+        onClick: async () => {
+          try {
+            state.banner = { kind: "ok", text: "正在计算 SHA-256 校验和…" };
+            renderStage();
+            const res = await postAction(`/api/jobs/${d.id}/verify`, { hash: true });
+            state.banner = {
+              kind: res.complete ? "ok" : "err",
+              text: res.complete ? `SHA-256 校验通过：${res.checked} 集哈希完全一致` : `SHA-256 校验发现不一致文件`
+            };
+          } catch (e) { state.banner = { kind: "err", text: e.message }; }
+          renderStage();
+        }
+      }, "SHA-256 校验"));
+    }
+
+    const nodes = [];
+    nodes.push(el("div", { className: "panel detail-head" },
+      el("div", null,
+        el("h1", { className: "detail-title" },
+          plan.stem,
+          statusBadge(d.status),
+          el("span", { className: "badge mono" }, d.id)
+        ),
+        el("div", { className: "detail-sub" },
+          `来源：${plan.site} · 线路：${plan.line_name} · 输出：${plan.output}`
+        )
+      ),
+      el("div", { className: "actions" }, ...actions)
+    ));
+
+    if (state.banner) {
+      nodes.push(el("div", { className: `banner ${state.banner.kind}` }, state.banner.text));
+    }
+    if (d.error) {
+      nodes.push(el("div", { className: "banner err" }, `任务异常：${d.error}`));
+    }
+
+    const curSpeed = sum.current && sum.current.speed_kbps ? sum.current.speed_kbps : sum.avg_speed_kbps;
+    const speedLabel = sum.current && sum.current.speed_kbps ? "实时下载速度" : "平均速率";
+    const sizeSub = sum.estimated_total_bytes ? `预计总量 ${fmtBytes(sum.estimated_total_bytes)}` : `${sum.completed} 集已落盘`;
+    const timeVal = active ? fmtDur(sum.elapsed_seconds) : fmtDur(sum.elapsed_seconds);
+    const timeSub = active ? `预计剩余 ${fmtDur(sum.eta_seconds)}` : (d.finished_at ? "已结束" : "未启动");
+
+    nodes.push(el("div", { className: "kpis" },
+      el("div", { className: "panel kpi" },
+        el("div", { className: "kpi-label" }, "完成进度"),
+        el("div", { className: "kpi-val" }, `${sum.completed} / ${sum.total}`),
+        el("div", { className: "kpi-sub" }, `${sum.progress_pct}%${sum.failed ? ` · ${sum.failed} 集失败` : ""}`)
+      ),
+      el("div", { className: "panel kpi" },
+        el("div", { className: "kpi-label" }, speedLabel),
+        el("div", { className: "kpi-val" }, fmtSpeed(curSpeed)),
+        el("div", { className: "kpi-sub" }, sum.avg_speed_kbps ? `全程均速 ${fmtSpeed(sum.avg_speed_kbps)}` : "等待传输")
+      ),
+      el("div", { className: "panel kpi" },
+        el("div", { className: "kpi-label" }, "已下载体积"),
+        el("div", { className: "kpi-val" }, fmtBytes(sum.total_bytes)),
+        el("div", { className: "kpi-sub" }, sizeSub)
+      ),
+      el("div", { className: "panel kpi" },
+        el("div", { className: "kpi-label" }, "已用时"),
+        el("div", { className: "kpi-val" }, timeVal),
+        el("div", { className: "kpi-sub" }, timeSub)
+      )
+    ));
+
+    if (sum.current) {
+      const c = sum.current;
+      let pct = 0;
+      let desc = "";
+      if (c.status === "publishing") {
+        pct = 98;
+        desc = "正在校验片尾并发布成品…";
+      } else if (c.total_bytes) {
+        pct = Math.min(100, Math.round((c.bytes || 0) / c.total_bytes * 100));
+        desc = `${fmtBytes(c.bytes || 0)} / ${fmtBytes(c.total_bytes)} (${pct}%)`;
+      } else if (c.total_parts) {
+        pct = Math.min(100, Math.round((c.parts || 0) / c.total_parts * 100));
+        desc = `分片 ${c.parts || 0} / ${c.total_parts} · ${fmtBytes(c.bytes || 0)}`;
+      }
+      nodes.push(el("div", { className: "panel section" },
+        el("div", { className: "section-title" },
+          `当前正在处理：第 ${c.episode} 集`,
+          el("span", null, `${fmtSpeed(c.speed_kbps)} · ${desc}`)
+        ),
+        el("div", { className: "progress-track" },
+          el("div", { className: "progress-fill", style: `width:${pct}%` })
+        )
+      ));
+    }
+
+    nodes.push(el("div", { className: "panel section" },
+      el("div", { className: "section-title" },
+        "Agent 审核依据",
+        el("span", null, `最短时长 ${(plan.min_seconds / 60).toFixed(0)} 分钟 · ${plan.strip_ads !== false ? "自动剔除中插广告" : "保留原清单"}`)
+      ),
+      el("div", { style: "font-size:13px;line-height:1.55;" }, plan.review || "—")
+    ));
+
+    const epNums = plan.episodes || [];
+    const epDict = d.episodes || {};
+    const tiles = epNums.map(n => {
+      const info = epDict[String(n)] || { status: "pending" };
+      const st = info.status || "pending";
+      return el("button", {
+        className: `ep-tile ${st}${state.selectedEp === n ? " selected" : ""}`,
+        onClick: () => {
+          state.selectedEp = state.selectedEp === n ? null : n;
+          renderStage();
+        }
+      }, `E${String(n).padStart(2, "0")}`);
+    });
+    const epSectionChildren = [
+      el("div", { className: "section-title" },
+        "分集状态矩阵（点击查看单集详情）",
+        sum.stripped_ad_segments > 0 ? el("span", null, `共剔除 ${sum.stripped_ad_segments} 个广告分片`) : null
+      ),
+      el("div", { className: "ep-grid" }, ...tiles),
+    ];
+    if (state.selectedEp !== null) {
+      const selData = epDict[String(state.selectedEp)] || { status: "pending", label: (plan.labels || {})[String(state.selectedEp)] };
+      epSectionChildren.push(renderInspector(state.selectedEp, selData));
+    }
+    nodes.push(el("div", { className: "panel section" }, ...epSectionChildren));
+
+    const prevLog = document.getElementById("worker-log-pre");
+    const prevScroll = prevLog ? prevLog.scrollTop : null;
+    const logLines = d.log_tail || [];
+    const logPre = state.logOpen
+      ? el("pre", { id: "worker-log-pre", className: "log-box" }, logLines.length ? logLines.join("\n") : "暂无日志输出")
+      : null;
+    nodes.push(el("div", { className: "panel section" },
+      el("div", { className: "section-title", style: "margin-bottom:" + (state.logOpen ? "10px" : "0") },
+        `后台运行日志（最近 ${logLines.length} 行）`,
+        el("button", {
+          className: "btn",
+          style: "padding:3px 10px;font-size:12px;",
+          onClick: () => { state.logOpen = !state.logOpen; renderStage(); }
+        }, state.logOpen ? "收起" : "展开")
+      ),
+      logPre
+    ));
+
+    stage.replaceChildren(...nodes);
+    if (logPre && prevScroll !== null) logPre.scrollTop = prevScroll;
+  }
+
+  async function applyOverview(ov) {
+    state.overview = ov;
+    renderHeader();
+    const jobs = ov.jobs || [];
+    if (!state.selectedId && jobs.length) {
+      state.selectedId = jobs[0].id;
+    }
+    renderSidebar();
+    if (state.selectedId) {
+      const hit = jobs.find(j => j.id === state.selectedId);
+      const hitKey = hit ? `${hit.status}|${hit.updated}|${hit.summary.completed}|${hit.summary.total_bytes}` : null;
+      if (hitKey && hitKey !== state.detailUpdated) {
+        state.detailUpdated = hitKey;
+        await loadDetail(state.selectedId);
+      } else if (!state.detail) {
+        await loadDetail(state.selectedId);
+      } else {
+        renderStage();
+      }
+    } else {
+      renderStage();
+    }
+  }
+
+  async function refreshAll() {
+    const res = await fetch("/api/overview");
+    const ov = await res.json();
+    await applyOverview(ov);
+  }
+
+  function connectSSE() {
+    const es = new EventSource("/api/events");
+    es.onopen = () => setConn("实时同步", "ok");
+    es.addEventListener("overview", ev => {
+      try {
+        setConn("实时同步", "ok");
+        applyOverview(JSON.parse(ev.data));
+      } catch {}
+    });
+    es.onerror = () => setConn("重连中…", "warn");
+  }
+
+  refreshAll().then(connectSSE).catch(() => setConn("连接失败", "err"));
+})();
+</script>
+</body>
+</html>
