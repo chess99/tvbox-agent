@@ -22,7 +22,7 @@ from tvbox_agent import web
 from tvbox_agent.adapters import AppRJAdapter, BttwooAdapter, WenCaiAdapter
 from tvbox_agent.common import Config, Error, HTTP
 from tvbox_agent.jobs import index_episodes, publish_candidate, summarize
-from tvbox_agent.media import download_file, download_hls, extract_sample, inspect_file, make_playlist
+from tvbox_agent.media import download_file, download_hls, extract_sample, inspect_file, inspect_hls, make_playlist
 from tvbox_agent.sources import config_json, normalize_year, number
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -58,6 +58,35 @@ class ConfigurationTests(unittest.TestCase):
         )
         self.assertIn("#EXT-X-MEDIA-SEQUENCE:27", parsed.content)
         self.assertNotIn("#EXT-X-BYTERANGE", parsed.content)
+
+    def test_hls_keeps_original_iv_and_initialization_key_after_a_cut(self):
+        source = (
+            '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:27\n'
+            '#EXT-X-KEY:METHOD=AES-128,URI="init.key",IV=0x0011\n'
+            '#EXT-X-MAP:URI="init.mp4"\n'
+            '#EXT-X-KEY:METHOD=AES-128,URI="video.key"\n'
+            '#EXTINF:4,\nfirst.m4s\n#EXT-X-DISCONTINUITY\n'
+            '#EXT-X-KEY:METHOD=AES-128,URI="rotated.key"\n'
+            '#EXTINF:1,\nshort.m4s\n#EXT-X-DISCONTINUITY\n'
+            '#EXTINF:4,\nlast.m4s\n'
+            '#EXT-X-KEY:METHOD=NONE\n#EXTINF:4,\nclear.m4s\n#EXT-X-ENDLIST\n'
+        )
+        parsed = make_playlist(source, "https://example.invalid/video.m3u8", "")
+        content, parts, duration = parsed.render({1})
+        self.assertEqual(duration, 12)
+        self.assertIn(f"IV=0x{27:032x}", content)
+        self.assertIn(f"IV=0x{29:032x}", content)
+        self.assertNotIn(f"IV=0x{28:032x}", content)
+        self.assertIn("#EXT-X-KEY:METHOD=NONE", content)
+        self.assertEqual(
+            {p.url.rsplit('/', 1)[1] for p in parts},
+            {"init.key", "init.mp4", "video.key", "rotated.key", "first.m4s", "last.m4s", "clear.m4s"},
+        )
+        last = parsed.sections[-1].segments[0]
+        mini, refs, _ = parsed.render_segments([[last]], ["#EXTM3U"])
+        self.assertLess(mini.index("IV=0x0011"), mini.index("#EXT-X-MAP"))
+        self.assertLess(mini.index("#EXT-X-MAP"), mini.index(f"IV=0x{29:032x}"))
+        self.assertEqual(len(refs), 4)
 
     def test_year_and_episode_normalization(self):
         self.assertEqual(normalize_year("2001-10-15"), "2001")
@@ -570,6 +599,50 @@ class DownloadTests(unittest.TestCase):
         )
         self.assertEqual((video_stream["width"], video_stream["height"]), (160, 96))
         self.assertLess(float(info["format"]["duration"]), 8.6)
+
+    @unittest.skipUnless(shutil.which("openssl"), "需要 OpenSSL 生成 AES-128 测试数据")
+    def test_encrypted_hls_ad_cut_and_late_sample(self):
+        raw = (self.root / "ad_episode.m3u8").read_text().splitlines()
+        keys = [bytes(range(16)), bytes(range(16, 32))]
+        for index, key in enumerate(keys):
+            (self.root / f"fixture-{index}.key").write_bytes(key)
+        lines = []
+        sequence = 27
+        for line in raw:
+            if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+                lines.append(f"#EXT-X-MEDIA-SEQUENCE:{sequence}")
+            elif line and not line.startswith("#"):
+                key_index = int(sequence >= 31)
+                if sequence in {27, 31}:
+                    lines.append(f'#EXT-X-KEY:METHOD=AES-128,URI="fixture-{key_index}.key"')
+                encrypted = f"encrypted-{sequence}.ts"
+                subprocess.run(
+                    ["openssl", "enc", "-aes-128-cbc", "-K", keys[key_index].hex(),
+                     "-iv", f"{sequence:032x}", "-in", str(self.root / line),
+                     "-out", str(self.root / encrypted)],
+                    capture_output=True, check=True,
+                )
+                lines.append(encrypted)
+                sequence += 1
+            else:
+                lines.append(line)
+        (self.root / "encrypted.m3u8").write_text("\n".join(lines) + "\n")
+        http = HTTP({"attempts": 2, "timeout": 3})
+        url = self.address + "/encrypted.m3u8"
+        result = inspect_hls(http, url, {})
+        self.assertIn("sample_streams", result, result)
+        self.assertTrue(any(s["codec_type"] == "video" for s in result["sample_streams"]))
+        self.assertEqual(result["suspected_ad_seconds"], 1)
+        dest = self.root / "encrypted-output"
+        dest.mkdir()
+        _, info = download_hls(http, url, {}, dest, 2, 4.0, strip_ads=True)
+        self.assertEqual(info["stripped_ad_segments"], 1)
+        edited = (dest / "index.m3u8").read_text()
+        self.assertNotIn(f"IV=0x{30:032x}", edited)
+        self.assertIn(f"IV=0x{31:032x}", edited)
+        sample = extract_sample(http, url, {}, dest / "sample", at_seconds=2, duration=2)
+        self.assertGreater(Path(sample["frame"]).stat().st_size, 0)
+        self.assertGreater(Path(sample["audio"]).stat().st_size, 0)
 
     def test_compact_show_sample_stop_cache_and_t4_search(self):
         compact = self.cli("show", "--site", "test/子仓/demo", "--video", "123")

@@ -19,7 +19,11 @@ from .common import Error, public_headers, read_json, url_http, write_json
 
 ATTR = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)')
 CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+|\*)")
-LOCAL_PROTOCOLS = "file,crypto,data"
+LOCAL_HLS_ARGS = [
+    "-protocol_whitelist", "file,crypto,data",
+    "-allowed_extensions",
+    "3gp,aac,avi,ac3,eac3,flac,mkv,m3u8,m4a,m4s,m4v,mpg,mov,mp2,mp3,mp4,mpeg,mpegts,ogg,ogv,oga,ts,vob,vtt,wav,webvtt,cmfv,cmfa,ec3,fmp4,key",
+]
 HEADER_TAGS = (
     "#EXTM3U",
     "#EXT-X-VERSION:",
@@ -51,15 +55,20 @@ class Part:
 
 
 @dataclass
-class Section:
-    index: int
-    segments: list[tuple[Part, float]]
+class Segment:
+    part: Part
     duration: float
     lines: list[str]
     key_line: str | None = None
-    map_line: str | None = None
+    init: tuple[str, str | None] | None = None
+
+
+@dataclass
+class Section:
+    index: int
+    segments: list[Segment]
+    duration: float
     start_offset: float = 0.0
-    part_names: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -78,35 +87,44 @@ class Playlist:
         kept = [s for s in self.sections if s.index not in exclude_sections]
         if not kept:
             raise Error("剔除片段后 HLS 清单没有剩余视频分片")
-        lines = list(self.header_lines)
+        return self.render_segments([s.segments for s in kept])
+
+    def render_segments(self, groups, header=None):
+        lines = list(self.header_lines if header is None else header)
         used_names = set()
         active_key = None
-        active_map = None
-        for idx, section in enumerate(kept):
+        active_init = None
+        duration = 0.0
+
+        def write_key(key):
+            nonlocal active_key
+            if key != active_key:
+                lines.append(key or "#EXT-X-KEY:METHOD=NONE")
+                if key:
+                    used_names.update(_line_part_names(key))
+                active_key = key
+
+        for idx, group in enumerate(groups):
             if idx > 0:
                 lines.append("#EXT-X-DISCONTINUITY")
-            has_key = any(l.startswith("#EXT-X-KEY:") for l in section.lines)
-            has_map = any(l.startswith("#EXT-X-MAP:") for l in section.lines)
-            if section.key_line and section.key_line != active_key and not has_key:
-                lines.append(section.key_line)
-                active_key = section.key_line
-            if section.map_line and section.map_line != active_map and not has_map:
-                lines.append(section.map_line)
-                active_map = section.map_line
-            for line in section.lines:
-                if line.startswith("#EXT-X-KEY:"):
-                    active_key = line
-                elif line.startswith("#EXT-X-MAP:"):
-                    active_map = line
-                lines.append(line)
-            used_names.update(section.part_names)
+            for segment in group:
+                if segment.init and segment.init != active_init:
+                    map_line, map_key = segment.init
+                    write_key(map_key)
+                    lines.append(map_line)
+                    used_names.update(_line_part_names(map_line))
+                    active_init = segment.init
+                write_key(segment.key_line)
+                lines.extend(segment.lines)
+                lines.append(segment.part.name)
+                used_names.add(segment.part.name)
+                duration += segment.duration
         lines.append("#EXT-X-ENDLIST")
         parts = [
             self.parts_by_name[name]
             for name in self.parts_by_name
             if name in used_names
         ]
-        duration = sum(s.duration for s in kept)
         return "\n".join(lines) + "\n", parts, duration
 
 
@@ -120,17 +138,16 @@ def make_playlist(text, url, advertised):
     if "#EXT-X-ENDLIST" not in text:
         raise Error("HLS 清单没有结束标记，无法作为完整点播归档")
     parts_by_name: dict[str, Part] = {}
-    segments: list[tuple[Part, float]] = []
+    segments: list[Segment] = []
     header_lines: list[str] = []
     sections: list[Section] = []
 
     ranges = {}
     length, pending = None, None
-    active_key, active_map = None, None
+    active_key, active_init = None, None
+    sequence = 0
     sec_lines: list[str] = []
-    sec_segments: list[tuple[Part, float]] = []
-    sec_part_names: set[str] = set()
-    sec_key, sec_map = None, None
+    sec_segments: list[Segment] = []
     elapsed = 0.0
     discontinuities = 0
 
@@ -138,7 +155,7 @@ def make_playlist(text, url, advertised):
         address = url_http(urljoin(url, address))
         digest = hashlib.sha256(f"{address}\n{span}".encode()).hexdigest()[:16]
         extension = re.search(r"\.([a-z0-9]{1,6})$", urlsplit(address).path, re.I)
-        suffix = extension[1] if extension else fallback
+        suffix = extension[1] if extension and fallback != "key" else fallback
         result = Part(address, f"{digest}.{suffix}", span)
         parts_by_name.setdefault(result.name, result)
         return parts_by_name[result.name]
@@ -156,27 +173,20 @@ def make_playlist(text, url, advertised):
         return start, start + count - 1
 
     def flush_section():
-        nonlocal sec_lines, sec_segments, sec_part_names, sec_key, sec_map, elapsed
+        nonlocal sec_lines, sec_segments, elapsed
         if sec_segments:
-            dur = sum(d for _, d in sec_segments)
+            dur = sum(s.duration for s in sec_segments)
             sections.append(
                 Section(
                     index=len(sections),
                     segments=sec_segments,
                     duration=dur,
-                    lines=sec_lines,
-                    key_line=sec_key,
-                    map_line=sec_map,
                     start_offset=elapsed,
-                    part_names=sec_part_names,
                 )
             )
             elapsed += dur
         sec_lines = []
         sec_segments = []
-        sec_part_names = set()
-        sec_key = active_key
-        sec_map = active_map
 
     for raw in text.splitlines():
         line = raw.strip()
@@ -187,6 +197,10 @@ def make_playlist(text, url, advertised):
             flush_section()
             continue
         if line.startswith(HEADER_TAGS) and not sec_segments and not sections:
+            if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+                sequence = int(line.partition(":")[2])
+                if not 0 <= sequence < 2**64:
+                    raise Error("HLS 媒体序号无效")
             header_lines.append(line)
             continue
         if line.startswith("#EXTINF:"):
@@ -198,9 +212,6 @@ def make_playlist(text, url, advertised):
             fields = attributes(line)
             if line.startswith("#EXT-X-KEY:") and fields.get("METHOD") == "NONE":
                 active_key = None
-                if not sec_segments and sec_key is None:
-                    sec_key = None
-                sec_lines.append(line)
                 continue
             if line.startswith("#EXT-X-KEY:") and (
                 fields.get("METHOD") != "AES-128"
@@ -229,24 +240,24 @@ def make_playlist(text, url, advertised):
             )
             if line.startswith("#EXT-X-KEY:"):
                 active_key = rendered_tag
-                if not sec_segments:
-                    sec_key = active_key
             else:
-                active_map = rendered_tag
-                if not sec_segments:
-                    sec_map = active_map
-            sec_part_names.add(part.name)
-            sec_lines.append(rendered_tag)
+                if active_key and "IV" not in attributes(active_key):
+                    raise Error("AES-128 初始化段缺少显式 IV")
+                active_init = rendered_tag, active_key
         elif "URI=" in line and line.startswith("#"):
             raise Error("HLS 含当前工具无法离线处理的外部轨道或地址")
         elif not line.startswith("#"):
             if length is None or length <= 0:
                 raise Error("HLS 分片缺少正的时长")
-            segment = add(line, span(pending, line) if pending else None)
-            segments.append((segment, length))
-            sec_segments.append((segment, length))
-            sec_part_names.add(segment.name)
-            sec_lines.append(segment.name)
+            part = add(line, span(pending, line) if pending else None)
+            key = active_key
+            if key and "IV" not in attributes(key):
+                # 省略 IV 的 AES-128 分片使用原清单媒体序号。剪辑或单段抽样会改变它在新清单里的编号。
+                key = f"{key},IV=0x{sequence + len(segments):032x}"
+            segment = Segment(part, length, sec_lines, key, active_init)
+            segments.append(segment)
+            sec_segments.append(segment)
+            sec_lines = []
             length, pending = None, None
         else:
             sec_lines.append(line)
@@ -259,7 +270,7 @@ def make_playlist(text, url, advertised):
         content="",
         parts=list(parts_by_name.values()),
         segments=segments,
-        duration=sum(d for _, d in segments),
+        duration=sum(s.duration for s in segments),
         advertised=advertised,
         header_lines=header_lines,
         sections=sections,
@@ -380,10 +391,8 @@ def run_media(args, env=None):
     return result.stdout
 
 
-def probe(path, protocol_whitelist=None, headers=None, env=None):
-    cmd = ["ffprobe", "-v", "error"]
-    if protocol_whitelist:
-        cmd.extend(["-protocol_whitelist", protocol_whitelist])
+def probe(path, input_args=(), headers=None, env=None):
+    cmd = ["ffprobe", "-v", "error", *input_args]
     cmd.extend(_ffmpeg_header_args(headers))
     cmd.extend(
         [
@@ -435,35 +444,24 @@ def _fetch_part_bytes(http, root, part, headers, max_bytes=None):
     return http.retry(part.url, fetch)
 
 
-def probe_segment(
-    http, root, part, headers, key_line=None, map_line=None, parts_by_name=None
-):
-    if key_line or map_line:
+def sample_playlist(http, root, playlist, segments, headers, tmpdir):
+    header = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:15"]
+    content, parts, duration = playlist.render_segments([segments], header)
+    for part in parts:
+        (tmpdir / part.name).write_bytes(_fetch_part_bytes(http, root, part, headers))
+    path = tmpdir / "sample.m3u8"
+    path.write_text(content, encoding="utf-8")
+    return path, duration
+
+
+def probe_segment(http, root, playlist, segment, headers):
+    if segment.key_line or segment.init:
         with tempfile.TemporaryDirectory(prefix="tvbox-probe-") as tmp:
-            tmpdir = Path(tmp)
-            for tag_line in (map_line, key_line):
-                if not tag_line:
-                    continue
-                for name in _line_part_names(tag_line):
-                    ref_part = (parts_by_name or {}).get(name)
-                    if ref_part:
-                        (tmpdir / name).write_bytes(
-                            _fetch_part_bytes(http, root, ref_part, headers)
-                        )
-            (tmpdir / part.name).write_bytes(
-                _fetch_part_bytes(http, root, part, headers)
-            )
-            mini = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:10"]
-            if map_line:
-                mini.append(map_line)
-            if key_line:
-                mini.append(key_line)
-            mini.extend(["#EXTINF:5,", part.name, "#EXT-X-ENDLIST"])
-            mini_path = tmpdir / "probe.m3u8"
-            mini_path.write_text("\n".join(mini) + "\n", encoding="utf-8")
-            return probe(mini_path, protocol_whitelist=LOCAL_PROTOCOLS).get(
+            mini_path, _ = sample_playlist(http, root, playlist, [segment], headers, Path(tmp))
+            return probe(mini_path, LOCAL_HLS_ARGS).get(
                 "streams", []
             )
+    part = segment.part
     data = _fetch_part_bytes(http, root, part, headers, max_bytes=500000)
     suffix = "." + part.name.rpartition(".")[2] if "." in part.name else ".ts"
     with tempfile.NamedTemporaryFile(suffix=suffix) as scratch:
@@ -491,7 +489,8 @@ def find_ad_sections(http, address, headers, playlist):
     candidates = [
         s
         for s in playlist.sections
-        if s.index != main_sec.index
+        if 0 < s.index < len(playlist.sections) - 1
+        and s.index != main_sec.index
         and s.duration <= 60.0
         and s.duration < playlist.duration * 0.20
         and len(s.segments) <= 15
@@ -499,15 +498,7 @@ def find_ad_sections(http, address, headers, playlist):
     if not candidates:
         return set(), {}
     try:
-        main_streams = probe_segment(
-            http,
-            address,
-            main_sec.segments[0][0],
-            headers,
-            key_line=main_sec.key_line,
-            map_line=main_sec.map_line,
-            parts_by_name=playlist.parts_by_name,
-        )
+        main_streams = probe_segment(http, address, playlist, main_sec.segments[0], headers)
         main_sig = video_signature(main_streams)
     except Error:
         return set(), {}
@@ -518,15 +509,7 @@ def find_ad_sections(http, address, headers, playlist):
     details = {}
     for sec in candidates:
         try:
-            cand_streams = probe_segment(
-                http,
-                address,
-                sec.segments[0][0],
-                headers,
-                key_line=sec.key_line,
-                map_line=sec.map_line,
-                parts_by_name=playlist.parts_by_name,
-            )
+            cand_streams = probe_segment(http, address, playlist, sec.segments[0], headers)
             cand_sig = video_signature(cand_streams)
         except Error:
             continue
@@ -550,12 +533,12 @@ def inspect_hls(http, address, headers, max_height=0):
     main_sec = max(playlist.sections, key=lambda s: s.duration)
     target = main_sec.duration * 0.90
     elapsed = 0.0
-    chosen_part = main_sec.segments[-1][0]
-    for part, duration in main_sec.segments:
-        chosen_part = part
-        if elapsed + duration >= target:
+    chosen = main_sec.segments[-1]
+    for segment in main_sec.segments:
+        chosen = segment
+        if elapsed + segment.duration >= target:
             break
-        elapsed += duration
+        elapsed += segment.duration
     out = {
         "duration_seconds": round(playlist.duration, 3),
         "segments": len(playlist.segments),
@@ -565,15 +548,7 @@ def inspect_hls(http, address, headers, max_height=0):
         "sample_offset_seconds": round(main_sec.start_offset + elapsed, 3),
     }
     try:
-        out["sample_streams"] = probe_segment(
-            http,
-            address,
-            chosen_part,
-            headers,
-            key_line=main_sec.key_line,
-            map_line=main_sec.map_line,
-            parts_by_name=playlist.parts_by_name,
-        )
+        out["sample_streams"] = probe_segment(http, address, playlist, chosen, headers)
     except Error as exc:
         out["sample_error"] = str(exc)
 
@@ -759,8 +734,7 @@ def download_hls(
             "-v",
             "error",
             "-y",
-            "-protocol_whitelist",
-            LOCAL_PROTOCOLS,
+            *LOCAL_HLS_ARGS,
             "-i",
             str(directory / "index.m3u8"),
             "-map",
@@ -919,52 +893,31 @@ def extract_sample(
             elapsed = 0.0
             picked = []
             picked_start = 0.0
-            for part, seg_dur in main_sec.segments:
-                if elapsed + seg_dur < target and not picked:
-                    elapsed += seg_dur
+            picked_duration = 0.0
+            for segment in main_sec.segments:
+                if elapsed + segment.duration < target and not picked:
+                    elapsed += segment.duration
                     continue
                 if not picked:
                     picked_start = elapsed
-                picked.append((part, seg_dur))
-                elapsed += seg_dur
-                if sum(d for _, d in picked) >= duration + 2:
+                picked.append(segment)
+                picked_duration += segment.duration
+                elapsed += segment.duration
+                if picked_duration >= duration + 2:
                     break
             if not picked:
                 picked = main_sec.segments[:1]
                 picked_start = 0.0
 
-            need_refs = set()
-            for tag_line in (main_sec.map_line, main_sec.key_line):
-                if tag_line:
-                    need_refs.update(_line_part_names(tag_line))
-            for name in need_refs:
-                ref_part = playlist.parts_by_name.get(name)
-                if ref_part:
-                    (tmpdir / name).write_bytes(
-                        _fetch_part_bytes(http, address, ref_part, headers)
-                    )
-            mini = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:15"]
-            if main_sec.map_line:
-                mini.append(main_sec.map_line)
-            if main_sec.key_line:
-                mini.append(main_sec.key_line)
-            for part, seg_dur in picked:
-                (tmpdir / part.name).write_bytes(
-                    _fetch_part_bytes(http, address, part, headers)
-                )
-                mini.append(f"#EXTINF:{seg_dur:.6f},")
-                mini.append(part.name)
-            mini.append("#EXT-X-ENDLIST")
-            source_path = tmpdir / "sample.m3u8"
-            source_path.write_text("\n".join(mini) + "\n", encoding="utf-8")
-            clip_dur = min(float(duration), sum(d for _, d in picked))
+            source_path, picked_duration = sample_playlist(http, address, playlist, picked, headers, tmpdir)
+            clip_dur = min(float(duration), picked_duration)
             seek_in_clip = min(2.0, clip_dur / 2)
             actual_offset = main_sec.start_offset + picked_start
             discontinuities = playlist.discontinuities
-            proto_args = ["-protocol_whitelist", LOCAL_PROTOCOLS]
+            proto_args = LOCAL_HLS_ARGS
             header_args = []
             input_target = str(source_path)
-            info = probe(source_path, protocol_whitelist=LOCAL_PROTOCOLS)
+            info = probe(source_path, LOCAL_HLS_ARGS)
         else:
             chunk = _fetch_part_bytes(
                 http,
