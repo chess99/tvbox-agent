@@ -63,8 +63,8 @@ def parser():
     plan.add_argument("--year")
     plan.add_argument("--output", help="任务的父目录")
     ads = plan.add_mutually_exclusive_group()
-    ads.add_argument("--strip-ads", action="store_true", help="确认候选是广告后，启用 HLS 短片段剔除")
-    ads.add_argument("--keep-ads", action="store_true", help="保留原清单，默认行为")
+    ads.add_argument("--strip-ads", action="store_true", help="启用 HLS 中插广告剔除（默认按配置开启）")
+    ads.add_argument("--keep-ads", action="store_true", help="保留原清单，不自动剔除中插广告")
 
     for action in ("start", "retry", "stop", "status", "verify", "_worker"):
         cmd = sub.add_parser(action)

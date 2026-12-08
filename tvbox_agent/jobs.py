@@ -131,7 +131,13 @@ def create(config, args):
         "max_height": args.max_height
         if args.max_height is not None
         else config.options["max_height"],
-        "strip_ads_confirmed": getattr(args, "strip_ads", False),
+        "strip_ads": (
+            False
+            if getattr(args, "keep_ads", False)
+            else True
+            if getattr(args, "strip_ads", False)
+            else config.options["strip_ads"]
+        ),
         "review": args.review,
     }
     folder.mkdir(parents=True, exist_ok=False)
@@ -656,7 +662,9 @@ def attempt_episode(site, options, folder, output, plan, line, episode, n, entry
                         options["workers"],
                         plan["min_seconds"],
                         plan["max_height"],
-                        strip_ads=plan.get("strip_ads_confirmed", False),
+                        strip_ads=plan.get(
+                            "strip_ads", plan.get("strip_ads_confirmed", True)
+                        ),
                         progress=progress,
                         check_stop=check_stop,
                     )
@@ -670,7 +678,7 @@ def attempt_episode(site, options, folder, output, plan, line, episode, n, entry
                         plan["min_seconds"],
                         plan["max_height"],
                         progress,
-                            check_stop=check_stop,
+                        check_stop=check_stop,
                     )
                 break
             except RefreshNeeded:

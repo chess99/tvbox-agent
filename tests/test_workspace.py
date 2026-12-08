@@ -546,8 +546,9 @@ class DownloadTests(unittest.TestCase):
             "probe", "--site", "test/子仓/demo", "--video", "123", "--line", "2"
         )
         sample = probed["samples"][0]
-        self.assertFalse(self.plan()["strip_ads_confirmed"])
-        self.assertTrue(self.plan("--strip-ads")["strip_ads_confirmed"])
+        self.assertTrue(self.plan()["strip_ads"])
+        self.assertFalse(self.plan("--keep-ads")["strip_ads"])
+        self.assertTrue(self.plan("--strip-ads")["strip_ads"])
         self.assertEqual(sample["discontinuities"], 2)
         self.assertTrue(
             any(c["is_ad_mismatch"] for c in sample["discontinuity_candidates"])

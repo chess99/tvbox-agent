@@ -788,7 +788,7 @@
     nodes.push(el("div", { className: "panel section" },
       el("div", { className: "section-title" },
         "Agent 审核依据",
-        el("span", null, `最短时长 ${(plan.min_seconds / 60).toFixed(0)} 分钟 · ${plan.strip_ads_confirmed ? "已启用广告剔除" : "保留原清单"}`)
+        el("span", null, `最短时长 ${(plan.min_seconds / 60).toFixed(0)} 分钟 · ${(plan.strip_ads ?? plan.strip_ads_confirmed ?? true) ? "自动剔除中插广告" : "保留原清单"}`)
       ),
       el("div", { style: "font-size:13px;line-height:1.55;" }, plan.review || "—")
     ));

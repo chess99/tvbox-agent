@@ -698,7 +698,7 @@ def download_hls(
     workers,
     minimum,
     max_height=0,
-    strip_ads=False,
+    strip_ads=True,
     progress=lambda **kw: None,
     *,
     check_stop=lambda: None,
@@ -708,7 +708,7 @@ def download_hls(
     ad_indices = set()
     stripped_segments = 0
     stripped_seconds = 0.0
-    if strip_ads and len(playlist.sections) > 1 and "#EXT-X-KEY:" not in playlist.content:
+    if strip_ads and len(playlist.sections) > 1:
         ad_indices, _ = find_ad_sections(http, address, headers, playlist)
         if ad_indices:
             stripped_segments = sum(
