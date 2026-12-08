@@ -10,8 +10,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import uuid
 
 from .common import (
@@ -23,14 +25,18 @@ from .common import (
     timestamp,
     write_json,
 )
-from .media import download_file, download_hls, is_hls, run_media
+from .media import detect_media_kind, download_file, download_hls, run_media
 from .sources import Catalog
 
 ID = re.compile(r"^[0-9a-f]{12}$")
 
 
+class StoppedError(Error):
+    pass
+
+
 def state_root(config):
-    return (ROOT / Path(config.data.get("state", ".local/jobs")).expanduser()).resolve()
+    return config.state_dir
 
 
 def work_dir(config, ident):
@@ -123,6 +129,8 @@ def create(config, args):
         "max_height": args.max_height
         if args.max_height is not None
         else config.options["max_height"],
+        "strip_ads": config.options["strip_ads"]
+        and not getattr(args, "keep_ads", False),
         "review": args.review,
     }
     folder.mkdir(parents=True, exist_ok=False)
@@ -148,6 +156,94 @@ def lock(path, wait=False):
             fcntl.flock(file, fcntl.LOCK_UN)
 
 
+def summarize(data):
+    plan = data["plan"]
+    episodes = data.get("episodes", {})
+    planned = plan.get("episodes", [])
+    total = len(planned)
+    counts = {"completed": 0, "downloading": 0, "publishing": 0, "failed": 0}
+    total_bytes = 0
+    stripped_ads = 0
+    current = None
+    for ep_key, entry in episodes.items():
+        st = entry.get("status", "")
+        if st in counts:
+            counts[st] += 1
+        total_bytes += int(entry.get("size") or entry.get("bytes") or 0)
+        stripped_ads += int(entry.get("stripped_ad_segments") or 0)
+        if st in {"downloading", "publishing"} and current is None:
+            current = {
+                "episode": int(ep_key),
+                "status": st,
+                "parts": entry.get("parts"),
+                "total_parts": entry.get("total_parts"),
+                "bytes": entry.get("bytes"),
+                "total_bytes": entry.get("total_bytes"),
+                "speed_kbps": entry.get("speed_kbps"),
+            }
+            current = {k: v for k, v in current.items() if v is not None}
+    pending = max(0, total - sum(counts.values()))
+    return {
+        "total": total,
+        **counts,
+        "pending": pending,
+        "total_bytes": total_bytes,
+        "stripped_ad_segments": stripped_ads,
+        "current": current,
+    }
+
+
+def compact_snapshot(data):
+    plan = {k: v for k, v in data["plan"].items() if k != "labels"}
+    pending_or_failed = {
+        k: v
+        for k, v in data.get("episodes", {}).items()
+        if v.get("status") != "completed" or v.get("error")
+    }
+    return {
+        "id": plan["id"],
+        "status": data["status"],
+        "pid": data.get("pid"),
+        "updated": data.get("updated"),
+        "error": data.get("error"),
+        "summary": summarize(data),
+        "plan": plan,
+        "episodes": pending_or_failed,
+    }
+
+
+def stop(config, ident):
+    folder = work_dir(config, ident)
+    state_file = folder / "state.json"
+    state = read_json(state_file)
+    pid = state.get("pid")
+    if state["status"] in {"running", "starting"} and process_alive(pid):
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                with lock(folder / "worker.lock"):
+                    break
+            except Error:
+                time.sleep(0.1)
+    with lock(folder / "worker.lock"):
+        state = read_json(state_file)
+        if state["status"] != "completed":
+            state["status"] = "stopped"
+            state["updated"] = timestamp()
+            for entry in state.get("episodes", {}).values():
+                if entry.get("status") == "downloading":
+                    entry["status"] = "stopped"
+            write_json(state_file, state)
+    return compact_snapshot(snapshot(folder))
 def process_alive(pid):
     if type(pid) is not int or pid <= 0:
         return False
@@ -282,6 +378,11 @@ def worker(config, ident):
     plan = read_json(folder / "plan.json")
     output = Path(plan["output"])
     output_lock = hashlib.sha256(str(output).encode()).hexdigest()
+
+    def handle_term(signum, frame):
+        raise StoppedError("任务已手动停止")
+
+    signal.signal(signal.SIGTERM, handle_term)
     with lock(folder / "worker.lock", wait=True):
         state = read_json(folder / "state.json")
         if state["status"] == "completed":
@@ -296,6 +397,11 @@ def worker(config, ident):
         try:
             with lock(state_root(config) / "output-locks" / f"{output_lock}.lock"):
                 execute(config, plan, folder, output, state, save)
+        except StoppedError as exc:
+            state["error"] = str(exc)
+            state["status"] = "stopped"
+            save()
+            print(state["error"], flush=True)
         except (Error, OSError, ValueError) as exc:
             state["error"] = str(exc)
             state["status"] = "failed"
@@ -363,24 +469,28 @@ def attempt_episode(site, options, folder, output, plan, line, episode, n, entry
             entry.update(data)
             save()
 
+        media_http = getattr(site, "media_http", site.http)
         for refresh in range(2):
-            address, headers = site.play(line, episode)
+            address, headers = site.play(
+                line, episode, max_height=plan["max_height"]
+            )
             try:
-                if is_hls(address):
+                if detect_media_kind(media_http, address, headers) == "hls":
                     candidate, info = download_hls(
-                        site.http,
+                        media_http,
                         address,
                         headers,
                         scratch,
                         options["workers"],
                         plan["min_seconds"],
                         plan["max_height"],
-                        progress,
+                        strip_ads=plan.get("strip_ads", True),
+                        progress=progress,
                     )
                     extension = "mp4"
                 else:
                     candidate, info, extension = download_file(
-                        site.http,
+                        media_http,
                         address,
                         headers,
                         scratch,
@@ -404,6 +514,9 @@ def attempt_episode(site, options, folder, output, plan, line, episode, n, entry
             duration_seconds=float(info["format"]["duration"]),
             streams=info["streams"],
         )
+        if info.get("stripped_ad_segments"):
+            entry["stripped_ad_segments"] = info["stripped_ad_segments"]
+            entry["stripped_ad_seconds"] = info["stripped_ad_seconds"]
         save()
         shutil.copyfile(candidate, temporary)
         if temporary.stat().st_size != entry["size"]:
@@ -413,6 +526,11 @@ def attempt_episode(site, options, folder, output, plan, line, episode, n, entry
         save()
         shutil.rmtree(scratch, ignore_errors=True)
         print(f"E{n:02d} 已验证 {path.name}", flush=True)
+    except StoppedError:
+        temporary.unlink(missing_ok=True)
+        entry["status"] = "stopped"
+        save()
+        raise
     except (Error, OSError, ValueError) as exc:
         temporary.unlink(missing_ok=True)
         # 成品可能已发布，保留记录供下一次按哈希判断能否恢复。

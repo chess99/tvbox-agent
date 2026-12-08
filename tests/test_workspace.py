@@ -1,7 +1,10 @@
 import base64
 from collections import Counter
+import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -11,12 +14,13 @@ import tempfile
 import threading
 import time
 import unittest
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
+from tvbox_agent.adapters import AppRJAdapter, BttwooAdapter, WenCaiAdapter
 from tvbox_agent.common import Error, HTTP
 from tvbox_agent.jobs import index_episodes
-from tvbox_agent.media import download_file, make_playlist
-from tvbox_agent.sources import config_json
+from tvbox_agent.media import download_file, download_hls, make_playlist
+from tvbox_agent.sources import config_json, normalize_year, number
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -52,6 +56,14 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("#EXT-X-MEDIA-SEQUENCE:27", parsed.content)
         self.assertNotIn("#EXT-X-BYTERANGE", parsed.content)
 
+    def test_year_and_episode_normalization(self):
+        self.assertEqual(normalize_year("2001-10-15"), "2001")
+        self.assertEqual(normalize_year(" 2025 "), "2025")
+        self.assertEqual(number("第01集(蓝光)"), 1)
+        self.assertEqual(number("第12话 [1080P]"), 12)
+        self.assertEqual(number("S01E03"), 3)
+        self.assertIsNone(number("4K高清"))
+
 
 @unittest.skipUnless(
     shutil.which("ffmpeg") and shutil.which("ffprobe"), "需要 FFmpeg 与 ffprobe"
@@ -68,6 +80,7 @@ class DownloadTests(unittest.TestCase):
             raise RuntimeError("测试需要连接本机回环地址")
         cls.address = f"http://127.0.0.1:{cls.server.server_port}"
         cls.requests = Counter()
+        cls.queries = []
         cls.ranges = []
         cls.offline = set()
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
@@ -85,7 +98,7 @@ class DownloadTests(unittest.TestCase):
             "-i",
             "sine=frequency=440",
             "-t",
-            "5",
+            "8",
             "-c:v",
             "libx264",
             "-g",
@@ -115,6 +128,55 @@ class DownloadTests(unittest.TestCase):
             check=True,
             capture_output=True,
         )
+        # 合成 1 秒不同分辨率与帧率的广告分片用于测试中插广告剔除
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880",
+                "-t",
+                "1",
+                "-c:v",
+                "libx264",
+                "-g",
+                "15",
+                "-c:a",
+                "aac",
+                "-f",
+                "mpegts",
+                "-y",
+                str(cls.root / "ad.ts"),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        orig_lines = (cls.root / "episode.m3u8").read_text().splitlines()
+        ad_lines = []
+        inserted = False
+        for line in orig_lines:
+            if not inserted and line == "episode2.ts":
+                ad_lines.append(line)
+                ad_lines.extend(
+                    [
+                        "#EXT-X-DISCONTINUITY",
+                        "#EXTINF:1.000000,",
+                        "ad.ts",
+                        "#EXT-X-DISCONTINUITY",
+                    ]
+                )
+                inserted = True
+            else:
+                ad_lines.append(line)
+        (cls.root / "ad_episode.m3u8").write_text("\n".join(ad_lines) + "\n")
         cls.direct = (cls.root / "original.mp4").read_bytes() + b"\0" * (
             2 * 1024 * 1024
         )
@@ -155,6 +217,7 @@ class DownloadTests(unittest.TestCase):
                 parts = urlsplit(self.path)
                 path = parts.path
                 cls.requests[path] += 1
+                cls.queries.append((path, parts.query))
                 if path in cls.offline:
                     return self.reply(b"not found", "text/plain", 404)
                 if path == "/box.json":
@@ -173,9 +236,48 @@ class DownloadTests(unittest.TestCase):
                                         "name": "示例",
                                         "type": 1,
                                         "api": cls.address + "/api",
-                                    }
+                                    },
+                                    {
+                                        "key": "t4demo",
+                                        "name": "T4示例",
+                                        "type": 4,
+                                        "api": cls.address + "/t4",
+                                    },
                                 ]
                             }
+                        ).encode()
+                    )
+                if path == "/t4":
+                    qs = parse_qs(parts.query)
+                    if "wd" in qs:
+                        return self.reply(
+                            json.dumps(
+                                {
+                                    "list": [
+                                        {
+                                            "vod_id": 456,
+                                            "vod_name": "T4剧",
+                                            "vod_year": "2024",
+                                        }
+                                    ]
+                                },
+                                ensure_ascii=False,
+                            ).encode()
+                        )
+                    return self.reply(
+                        json.dumps(
+                            {
+                                "list": [
+                                    {
+                                        "vod_id": 456,
+                                        "vod_name": "T4剧",
+                                        "vod_year": "2024",
+                                        "vod_play_from": "线路A",
+                                        "vod_play_url": "第1集$ep1",
+                                    }
+                                ]
+                            },
+                            ensure_ascii=False,
                         ).encode()
                     )
                 if path == "/api":
@@ -188,10 +290,12 @@ class DownloadTests(unittest.TestCase):
                                         "vod_name": "测试剧",
                                         "vod_year": "2026",
                                         "vod_actor": "测试演员",
-                                        "vod_play_from": "测试线",
+                                        "vod_play_from": "测试线$$$广告线",
                                         "vod_play_url": "第1集$"
                                         + cls.address
-                                        + "/episode.m3u8",
+                                        + "/episode.m3u8$$$第1集$"
+                                        + cls.address
+                                        + "/ad_episode.m3u8",
                                     }
                                 ]
                             },
@@ -352,3 +456,258 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(suffix, "mp4")
         self.assertEqual(output.read_bytes(), self.direct)
         self.assertEqual(self.ranges, [None, f"bytes={1024 * 1024 + 4096}-"])
+
+    def test_direct_proxy_ignores_environment_proxy(self):
+        old_http = os.environ.get("HTTP_PROXY")
+        old_https = os.environ.get("HTTPS_PROXY")
+        os.environ["HTTP_PROXY"] = "http://127.0.0.1:1"
+        os.environ["HTTPS_PROXY"] = "http://127.0.0.1:1"
+        try:
+            _, data = HTTP({"attempts": 1, "timeout": 3}, proxy="direct").get(
+                self.address + "/box.json"
+            )
+            self.assertIn(b"index.json", data)
+        finally:
+            if old_http is None:
+                os.environ.pop("HTTP_PROXY", None)
+            else:
+                os.environ["HTTP_PROXY"] = old_http
+            if old_https is None:
+                os.environ.pop("HTTPS_PROXY", None)
+            else:
+                os.environ["HTTPS_PROXY"] = old_https
+
+    def test_hls_ad_stripping_probe_and_download(self):
+        probed = self.cli(
+            "probe", "--site", "test/子仓/demo", "--video", "123", "--line", "2"
+        )
+        sample = probed["samples"][0]
+        self.assertEqual(sample["discontinuities"], 2)
+        self.assertTrue(
+            any(c["is_ad_mismatch"] for c in sample["discontinuity_candidates"])
+        )
+        dest = self.root / "adstrip"
+        dest.mkdir()
+        output, info = download_hls(
+            HTTP({"attempts": 2, "timeout": 3}),
+            self.address + "/ad_episode.m3u8",
+            {},
+            dest,
+            2,
+            4.0,
+            strip_ads=True,
+        )
+        self.assertEqual(info.get("stripped_ad_segments"), 1)
+        video_stream = next(
+            s for s in info["streams"] if s["codec_type"] == "video"
+        )
+        self.assertEqual((video_stream["width"], video_stream["height"]), (160, 96))
+        self.assertLess(float(info["format"]["duration"]), 8.6)
+
+    def test_compact_show_sample_stop_cache_and_t4_search(self):
+        compact = self.cli("show", "--site", "test/子仓/demo", "--video", "123")
+        self.assertNotIn("episodes", compact["lines"][0])
+        self.assertEqual(compact["lines"][0]["range"], "1")
+        full = self.cli("show", "--site", "test/子仓/demo", "--video", "123", "--full")
+        self.assertEqual(len(full["lines"][0]["episodes"]), 1)
+
+        sampled = self.cli(
+            "sample",
+            "--site",
+            "test/子仓/demo",
+            "--video",
+            "123",
+            "--line",
+            "1",
+            "--duration",
+            "2",
+        )
+        self.assertTrue(Path(sampled["frame"]).stat().st_size > 0)
+        self.assertTrue(Path(sampled["audio"]).stat().st_size > 0)
+
+        before_box = self.requests["/box.json"]
+        self.cli("sources")
+        self.assertEqual(self.requests["/box.json"], before_box)
+        self.cli("sources", "--refresh")
+        self.assertGreater(self.requests["/box.json"], before_box)
+
+        self.cli("search", "T4", "--site", "test/子仓/t4demo")
+        t4_queries = [q for p, q in self.queries if p == "/t4"]
+        self.assertTrue(t4_queries)
+        self.assertNotIn("ac=detail", t4_queries[-1])
+
+        ident = self.plan("--title", "停止测试")["id"]
+        self.offline.add("/episode0.ts")
+        try:
+            self.cli("start", ident)
+            time.sleep(0.1)
+            stopped = self.cli("stop", ident)
+            self.assertIn(stopped["status"], {"stopped", "completed", "failed"})
+        finally:
+            self.offline.discard("/episode0.ts")
+
+
+class AdapterTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), cls.handler())
+        cls.address = f"http://127.0.0.1:{cls.server.server_port}"
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    @classmethod
+    def handler(cls):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, payload, ctype="application/json"):
+                body = (
+                    payload.encode("utf-8")
+                    if isinstance(payload, str)
+                    else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_HEAD(self):
+                self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self):
+                parts = urlsplit(self.path)
+                qs = parse_qs(parts.query)
+                if parts.path == "/api/mw-movie/anonymous/video/searchByWord":
+                    return self.reply(
+                        {
+                            "data": {
+                                "result": {
+                                    "total": 1,
+                                    "list": [
+                                        {
+                                            "vodId": 131030,
+                                            "vodName": "寻秦记2001",
+                                            "vodYear": "2001",
+                                            "vodLang": "粤语",
+                                        }
+                                    ],
+                                }
+                            }
+                        }
+                    )
+                if parts.path == "/api/mw-movie/anonymous/video/detail":
+                    return self.reply(
+                        {
+                            "data": {
+                                "vodId": 131030,
+                                "vodName": "寻秦记2001",
+                                "vodYear": "2001",
+                                "episodeList": [{"name": "1", "nid": 99}],
+                            }
+                        }
+                    )
+                if parts.path == "/api/mw-movie/anonymous/v2/video/episode/url":
+                    return self.reply(
+                        {
+                            "data": {
+                                "list": [
+                                    {
+                                        "resolutionName": "蓝光",
+                                        "url": cls.address + "/wc.m3u8",
+                                    }
+                                ]
+                            }
+                        }
+                    )
+                if parts.path == "/search":
+                    return self.reply(
+                        '<div data-vod-id="1"><a href="/play/abc"><img alt="比特片"/></a></div>',
+                        "text/html",
+                    )
+                if parts.path == "/play/abc":
+                    return self.reply(
+                        "<h1>比特片</h1><div>年份</div><div>2001</div>"
+                        "<script>var x={userlink:'u1',};</script>"
+                        "<a href=\"/play/abc\" @click.prevent=\"handleEpisodeClick($el.getAttribute('href'), '1017', 1, 1)\" data-line=\"1\">"
+                        "<span x-show=\"showEpisode(1)\">第1集</span></a>",
+                        "text/html",
+                    )
+                if parts.path == "/video/play":
+                    expected = hmac.new(
+                        b"abc",
+                        f"1017:{qs['t'][0]}:abc".encode(),
+                        hashlib.sha256,
+                    ).hexdigest()[:32]
+                    if qs["s"][0] != expected:
+                        return self.reply({"code": 403})
+                    return self.reply(
+                        {
+                            "code": 200,
+                            "data": {
+                                "quality_urls": [
+                                    {"bitrate": 1080, "url": cls.address + "/bt.mp4"}
+                                ]
+                            },
+                        }
+                    )
+                if parts.path == "/parse":
+                    return self.reply({"url": cls.address + "/rj.m3u8", "UA": "TestUA"})
+                return self.reply({})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path == "/v3/home/search":
+                    return self.reply(
+                        {"data": {"list": [{"vod_id": 7, "vod_name": "热播剧", "vod_year": "2020"}]}}
+                    )
+                if self.path == "/v3/home/vod_details":
+                    return self.reply(
+                        {
+                            "data": {
+                                "vod_name": "热播剧",
+                                "vod_year": "2020",
+                                "vod_play_list": [
+                                    {
+                                        "name": "线1",
+                                        "parse_urls": [cls.address + "/parse?url="],
+                                        "urls": [{"name": "第1集", "url": "raw1"}],
+                                    }
+                                ],
+                            }
+                        }
+                    )
+                return self.reply({})
+
+        return Handler
+
+    def test_wencai_apprj_and_bttwoo_adapters(self):
+        http = HTTP({"attempts": 1, "timeout": 3})
+
+        wc = WenCaiAdapter({"ext": self.address}, http)
+        self.assertEqual(wc.search("寻秦记")["results"][0]["id"], "131030")
+        wc_detail = wc.detail("131030")
+        self.assertEqual(wc_detail["lines"][0]["episodes"][0]["number"], 1)
+        wc_url, _ = wc.play(wc_detail["lines"][0], wc_detail["lines"][0]["episodes"][0])
+        self.assertTrue(wc_url.endswith("/wc.m3u8"))
+
+        rj = AppRJAdapter({"ext": {"url": self.address}}, http)
+        self.assertEqual(rj.search("热播剧")["results"][0]["id"], "7")
+        rj_detail = rj.detail("7")
+        rj_url, rj_hdr = rj.play(rj_detail["lines"][0], rj_detail["lines"][0]["episodes"][0])
+        self.assertTrue(rj_url.endswith("/rj.m3u8"))
+        self.assertEqual(rj_hdr["User-Agent"], "TestUA")
+
+        bt = BttwooAdapter({"ext": {"siteUrl": self.address}}, http)
+        self.assertEqual(bt.search("比特片")["results"][0]["id"], "play/abc")
+        bt_detail = bt.detail("play/abc")
+        self.assertEqual(bt_detail["year"], "2001")
+        bt_url, _ = bt.play(bt_detail["lines"][0], bt_detail["lines"][0]["episodes"][0])
+        self.assertTrue(bt_url.endswith("/bt.mp4"))

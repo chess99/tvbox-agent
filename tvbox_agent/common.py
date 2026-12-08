@@ -13,7 +13,7 @@ import tempfile
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 import re
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -87,16 +87,68 @@ class Config:
         return (ROOT / Path(value).expanduser()).resolve()
 
     @property
+    def state_dir(self):
+        value = self.data.get("state", ".local/jobs")
+        return (ROOT / Path(value).expanduser()).resolve()
+
+    @property
+    def cache_dir(self):
+        if "cache" in self.data:
+            return (ROOT / Path(self.data["cache"]).expanduser()).resolve()
+        if "state" in self.data:
+            return self.state_dir.parent / "cache"
+        return ROOT / ".local" / "cache"
+
+    @property
     def options(self):
         raw = self.data.get("download", {})
-        settings = dict(workers=4, attempts=5, timeout=20, max_height=0)
-        for key in settings:
+        settings = dict(
+            workers=8,
+            attempts=5,
+            timeout=20,
+            max_height=0,
+            strip_ads=True,
+            cache_ttl=600,
+        )
+        for key in ("workers", "attempts", "timeout", "max_height", "cache_ttl"):
             value = raw.get(key, settings[key])
-            lower = 0 if key == "max_height" else 1
+            lower = 0 if key in {"max_height", "cache_ttl"} else 1
             if type(value) is not int or value < lower:
                 raise Error(f"download.{key} 必须是大于等于 {lower} 的整数")
             settings[key] = value
+        strip_ads = raw.get("strip_ads", settings["strip_ads"])
+        if type(strip_ads) is not bool:
+            raise Error("download.strip_ads 必须是布尔值")
+        settings["strip_ads"] = strip_ads
         return settings
+
+    @property
+    def api_options(self):
+        opts = dict(self.options)
+        opts["attempts"] = min(opts["attempts"], 2)
+        opts["timeout"] = min(opts["timeout"], 10)
+        return opts
+
+    @staticmethod
+    def _validate_proxy(value, field):
+        if value is None:
+            return "direct"
+        if not isinstance(value, str) or (
+            value not in {"direct", "system"}
+            and not value.startswith(("http://", "https://"))
+        ):
+            raise Error(f"{field} 必须是 'direct'、'system' 或 http(s):// 代理地址")
+        return value
+
+    @property
+    def proxy(self):
+        return self._validate_proxy(self.data.get("proxy", "direct"), "proxy")
+
+    @property
+    def media_proxy(self):
+        return self._validate_proxy(
+            self.data.get("media_proxy", "direct"), "media_proxy"
+        )
 
 
 def url_http(value):
@@ -149,23 +201,36 @@ def retry_after(value, attempt):
     return min(0.5 * 2**attempt, 12)
 
 
+def _proxy_handler(proxy):
+    if proxy in (None, "direct"):
+        return ProxyHandler({})
+    if proxy == "system":
+        return ProxyHandler()
+    return ProxyHandler({"http": proxy, "https": proxy})
+
+
 class HTTP:
-    def __init__(self, options=None):
+    def __init__(self, options=None, proxy="direct"):
         options = options or {}
         self.attempts = options.get("attempts", 5)
         self.timeout = options.get("timeout", 20)
+        self.proxy = proxy or "direct"
 
     @contextmanager
-    def open(self, url, headers=None):
+    def open(self, url, headers=None, data=None, method=None):
         req = Request(
             url_http(url),
+            data=data,
             headers={
                 "User-Agent": USER_AGENT,
                 "Accept-Encoding": "identity",
                 **(headers or {}),
             },
+            method=method,
         )
-        with build_opener(Redirects()).open(req, timeout=self.timeout) as response:
+        with build_opener(_proxy_handler(self.proxy), Redirects()).open(
+            req, timeout=self.timeout
+        ) as response:
             yield response
 
     def retry(self, url, action):
@@ -204,3 +269,25 @@ class HTTP:
                 return response.url, data
 
         return self.retry(url, receive)
+
+    def post(self, url, data, headers=None, limit=16 * 1024 * 1024):
+        payload = data.encode("utf-8") if isinstance(data, str) else data
+
+        def receive():
+            with self.open(url, headers, data=payload, method="POST") as response:
+                body = response.read(limit + 1)
+                if len(body) > limit:
+                    raise Error("接口响应超过读取上限")
+                declared = response.headers.get("Content-Length")
+                if declared and int(declared) != len(body):
+                    raise http.client.IncompleteRead(body, int(declared) - len(body))
+                return response.url, body
+
+        return self.retry(url, receive)
+
+    def head(self, url, headers=None):
+        def check():
+            with self.open(url, headers, method="HEAD") as response:
+                return response.status, response.url
+
+        return self.retry(url, check)

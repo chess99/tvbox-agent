@@ -3,11 +3,14 @@
     "my-box": "https://example.invalid/config.json"
   },
   "site_overrides": {},
+  "proxy": "direct",
+  "media_proxy": "direct",
   "output": ".local/downloads",
   "download": {
-    "workers": 4,
+    "workers": 8,
     "attempts": 5,
     "timeout": 20,
-    "max_height": 0
+    "max_height": 0,
+    "strip_ads": true
   }
 }
