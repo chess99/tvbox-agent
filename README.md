@@ -55,9 +55,9 @@
 ~~~
 
 - `show` 默认输出精简的线路汇总（集数、范围、缺集/重复集、首尾标签），加 `--full` 查看完整分集列表。
-- `probe` 默认抽查首、中、末集（支持 AES-128 加密 HLS 与 `#EXT-X-MAP`），并检测 `#EXT-X-DISCONTINUITY` 处夹杂的异分辨率/帧率广告段落。下载默认自动剔除已确认的中插广告，加 `--keep-ads` 可保留原清单。
+- `probe` 默认抽查首、中、末集（支持 AES-128 加密 HLS 与 `#EXT-X-MAP`），并标出 `#EXT-X-DISCONTINUITY` 附近分辨率或帧率不同的短段。默认保留原清单。确认候选段落是中插广告后，用 `plan --strip-ads` 启用剔除。
 - `sample` 只下载单集前段数个分片（或文件头），生成 `frame.jpg` 和 12 秒 `audio.mp3`，方便 Agent 用多模态能力直接确认画质、水印及国/粤语配音。
-- `start` 启动脱离终端会话的后台任务；`jobs` 和 `status` 默认返回紧凑进度（含速度、百分比与 ETA），`status --full` 查看全部单集记录；`stop` 优雅中止，`retry` 恢复，`verify --hash` 复算 SHA-256。
+- `start` 启动脱离终端会话的后台任务。`jobs` 和 `status` 默认返回紧凑进度（含速度、百分比与 ETA），`status --full` 查看全部单集记录。`stop` 请求后台任务在安全点停止，`retry` 恢复，`verify --hash` 复算 SHA-256。
 
 ## 三层人机协同监控（无需反复轮询 CLI）
 

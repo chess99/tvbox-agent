@@ -390,6 +390,7 @@
 <script>
 (() => {
   const STATUS_META = {
+    stopping: { label: "停止中", cls: "warn", pulse: false },
     running: { label: "下载中", cls: "run", pulse: true },
     starting: { label: "启动中", cls: "run", pulse: true },
     completed: { label: "已完成", cls: "ok", pulse: false },
@@ -494,7 +495,7 @@
 
   function filteredJobs() {
     const jobs = (state.overview && state.overview.jobs) || [];
-    if (state.filter === "active") return jobs.filter(j => j.status === "running" || j.status === "starting");
+    if (state.filter === "active") return jobs.filter(j => ["running", "starting", "stopping"].includes(j.status));
     if (state.filter === "completed") return jobs.filter(j => j.status === "completed");
     if (state.filter === "issue") return jobs.filter(j => ["failed", "interrupted", "stopped"].includes(j.status));
     return jobs;
@@ -631,6 +632,7 @@
     const plan = d.plan;
     const sum = d.summary;
     const active = d.status === "running" || d.status === "starting";
+    const stopping = d.status === "stopping";
     const resumable = ["failed", "interrupted", "stopped", "planned"].includes(d.status);
 
     const actions = [
@@ -648,18 +650,18 @@
         }
       }, "打开目录")
     ];
-    if (active) {
+    if (active || stopping) {
       actions.push(el("button", {
         className: "btn danger",
-        disabled: state.busy,
+        disabled: state.busy || stopping,
         onClick: async () => {
           try {
             await postAction(`/api/jobs/${d.id}/stop`);
-            state.banner = { kind: "ok", text: "已发送停止信号" };
+            state.banner = { kind: "ok", text: "已请求停止，当前操作收尾后可继续下载" };
             await refreshAll();
           } catch (e) { state.banner = { kind: "err", text: e.message }; renderStage(); }
         }
-      }, "停止任务"));
+      }, stopping ? "停止中…" : "停止任务"));
     }
     if (resumable) {
       actions.push(el("button", {
@@ -786,7 +788,7 @@
     nodes.push(el("div", { className: "panel section" },
       el("div", { className: "section-title" },
         "Agent 审核依据",
-        el("span", null, `最短时长 ${(plan.min_seconds / 60).toFixed(0)} 分钟 · ${plan.strip_ads !== false ? "自动剔除中插广告" : "保留原清单"}`)
+        el("span", null, `最短时长 ${(plan.min_seconds / 60).toFixed(0)} 分钟 · ${plan.strip_ads_confirmed ? "已启用广告剔除" : "保留原清单"}`)
       ),
       el("div", { style: "font-size:13px;line-height:1.55;" }, plan.review || "—")
     ));

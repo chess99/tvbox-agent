@@ -62,11 +62,15 @@ def parser():
     plan.add_argument("--title")
     plan.add_argument("--year")
     plan.add_argument("--output", help="任务的父目录")
-    plan.add_argument("--keep-ads", action="store_true", help="保留 HLS 中插广告段落")
+    ads = plan.add_mutually_exclusive_group()
+    ads.add_argument("--strip-ads", action="store_true", help="确认候选是广告后，启用 HLS 短片段剔除")
+    ads.add_argument("--keep-ads", action="store_true", help="保留原清单，默认行为")
 
     for action in ("start", "retry", "stop", "status", "verify", "_worker"):
         cmd = sub.add_parser(action)
         cmd.add_argument("id")
+        if action == "_worker":
+            cmd.add_argument("--run-id", required=True)
         if action == "status":
             cmd.add_argument("--full", action="store_true", help="输出完整分集记录")
         if action == "verify":
@@ -253,7 +257,7 @@ def _pick_watch_id(config):
         raise Error("当前没有本地任务")
     candidates.sort(
         key=lambda s: (
-            0 if s["status"] in {"running", "starting"} else 1,
+            0 if s["status"] in jobs.ACTIVE else 1,
             -(jobs._parse_iso(s["plan"].get("created")) or 0.0),
         )
     )
@@ -382,7 +386,7 @@ def dispatch(args):
             )
         return rows
     if args.command == "_worker":
-        jobs.worker(config, args.id)
+        jobs.worker(config, args.id, args.run_id)
         return None
     if args.command == "_ui_server":
         web.ui_run_foreground(config, args.host, args.port)

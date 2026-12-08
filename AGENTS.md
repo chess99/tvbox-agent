@@ -14,7 +14,7 @@
 2. 使用 `./tvbox show` 查看汇总后的线路、集数范围、缺集与重复集；需要逐集标签时加 `--full`。结合用户要求和客观资料核对年份、演员、语言（国语/粤语）和实际总集数。
 3. 对选定线路使用 `./tvbox probe`（默认抽查首、中、末集）。重点检查：
    - 清单总时长与实际探测到的视频分辨率、帧率；
-   - 是否存在 `#EXT-X-DISCONTINUITY` 及 `discontinuity_candidates` 标记的中插广告段落（下载默认自动剔除异分辨率/帧率的短广告段，除非加 `--keep-ads`）。
+   - 是否存在 `#EXT-X-DISCONTINUITY` 及 `discontinuity_candidates` 标记的可疑短段。分辨率或帧率差异只能作为核查线索。下载默认保留原清单，只有确认是广告后才在计划里加 `--strip-ads`。
 4. 若元数据或语言标注存疑（例如“国语”条目实际可能是粤语、存在硬字幕/台标水印等），使用 `./tvbox sample` 抽取关键帧 `frame.jpg` 和短音频 `audio.mp3`，用文件读取工具直接看图听音确认后再做决定。
 5. 人工确认后用 `./tvbox plan` 记录依据（`--review`、预期集数、最短时长），再用 `./tvbox start <id>` 启动后台任务。若用户只要查询则停在候选结果。
 6. `start` 返回后由独立后台进程接管，不随对话结束而退出（macOS 默认在完成或异常时发桌面通知）。用户想可视化盯盘时，可建议运行 `./tvbox ui --daemon --open`（本地 Web 控制台）或 `./tvbox watch`（终端实时进度条）。Agent 侧仍用 `./tvbox jobs` 或 `./tvbox status <id>` 查摘要进度（`--full` 看全部分集明细），用 `stop <id>` 中止，用 `retry <id>` 断点续传/复用已下好分片，完成后用 `verify <id> --hash` 核对成品。

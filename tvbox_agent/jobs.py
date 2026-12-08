@@ -30,6 +30,7 @@ from .media import detect_media_kind, download_file, download_hls, run_media
 from .sources import Catalog, _format_spans
 
 ID = re.compile(r"^[0-9a-f]{12}$")
+ACTIVE = {"starting", "running", "stopping"}
 
 
 class StoppedError(Error):
@@ -130,8 +131,7 @@ def create(config, args):
         "max_height": args.max_height
         if args.max_height is not None
         else config.options["max_height"],
-        "strip_ads": config.options["strip_ads"]
-        and not getattr(args, "keep_ads", False),
+        "strip_ads_confirmed": getattr(args, "strip_ads", False),
         "review": args.review,
     }
     folder.mkdir(parents=True, exist_ok=False)
@@ -255,7 +255,7 @@ def summarize(data):
     status = data.get("status", "")
     start_ts = _parse_iso(data.get("started_at")) or _parse_iso(plan.get("created"))
     end_ts = _parse_iso(data.get("finished_at"))
-    if end_ts is None and status not in {"running", "starting"}:
+    if end_ts is None and status not in ACTIVE:
         end_ts = _parse_iso(data.get("updated"))
     if start_ts is not None:
         ref_end = end_ts if end_ts is not None else time.time()
@@ -336,36 +336,18 @@ def compact_snapshot(data):
 
 def stop(config, ident):
     folder = work_dir(config, ident)
-    state_file = folder / "state.json"
-    state = read_json(state_file)
-    pid = state.get("pid")
-    if state["status"] in {"running", "starting"} and process_alive(pid):
-        try:
-            os.killpg(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            try:
-                with lock(folder / "worker.lock"):
-                    break
-            except Error:
-                time.sleep(0.1)
-    with lock(folder / "worker.lock"):
-        state = read_json(state_file)
-        if state["status"] != "completed":
-            state["status"] = "stopped"
-            state["updated"] = timestamp()
-            for entry in state.get("episodes", {}).values():
-                if entry.get("status") == "downloading":
-                    entry["status"] = "stopped"
-            write_json(state_file, state)
+    state = snapshot(folder)
+    if state["status"] in ACTIVE:
+        if not state.get("run_id"):
+            raise Error("该任务由旧版本启动，支持停止的新任务会在下次启动时启用")
+        stop_file(folder, state["run_id"]).touch(exist_ok=True)
     return compact_snapshot(snapshot(folder))
+
+
+def stop_file(folder, run_id):
+    if not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        raise Error("运行标识无效")
+    return folder / f"stop-{run_id}"
 def process_alive(pid):
     if type(pid) is not int or pid <= 0:
         return False
@@ -391,6 +373,8 @@ def snapshot(folder):
                     state["status"] = "interrupted"
         except Error:
             state = read_json(folder / "state.json")
+        if state["status"] in ACTIVE and state.get("run_id") and stop_file(folder, state["run_id"]).is_file():
+            state["status"] = "stopping"
     return {"plan": plan, **state}
 
 
@@ -402,7 +386,8 @@ def start(config, ident):
             return snapshot(folder)
         if state["status"] == "starting" and process_alive(state.get("pid")):
             raise Error("任务已经启动")
-        state.update(status="starting", updated=timestamp())
+        run_id = uuid.uuid4().hex
+        state.update(status="starting", updated=timestamp(), run_id=run_id)
         try:
             with (folder / "worker.log").open("ab") as log:
                 process = subprocess.Popen(
@@ -413,6 +398,8 @@ def start(config, ident):
                         str(config.path),
                         "_worker",
                         ident,
+                        "--run-id",
+                        run_id,
                     ],
                     stdin=subprocess.DEVNULL,
                     stdout=log,
@@ -519,19 +506,24 @@ def verify_tail(path, info):
     )
 
 
-def worker(config, ident):
+def worker(config, ident, run_id):
     folder = work_dir(config, ident)
+    stop = stop_file(folder, run_id)
     plan = read_json(folder / "plan.json")
     output = Path(plan["output"])
     output_lock = hashlib.sha256(str(output).encode()).hexdigest()
 
+    def check_stop():
+        if stop.is_file():
+            raise StoppedError("任务已手动停止")
+
     def handle_term(signum, frame):
-        raise StoppedError("任务已手动停止")
+        stop.touch(exist_ok=True)
 
     signal.signal(signal.SIGTERM, handle_term)
     with lock(folder / "worker.lock", wait=True):
         state = read_json(folder / "state.json")
-        if state["status"] == "completed":
+        if state["status"] != "starting" or state.get("run_id") != run_id:
             return
         now_iso = timestamp()
         state.setdefault("started_at", now_iso)
@@ -545,7 +537,7 @@ def worker(config, ident):
         save()
         try:
             with lock(state_root(config) / "output-locks" / f"{output_lock}.lock"):
-                execute(config, plan, folder, output, state, save)
+                execute(config, plan, folder, output, state, save, check_stop)
             state["finished_at"] = timestamp()
             save()
             done_count = sum(
@@ -578,9 +570,12 @@ def worker(config, ident):
             _log(state["error"])
             notify_desktop(config, f"TVBox 下载失败 · {plan['stem']}", str(exc)[:120])
             raise
+        finally:
+            stop.unlink(missing_ok=True)
 
 
-def execute(config, plan, folder, output, state, save):
+def execute(config, plan, folder, output, state, save, check_stop):
+    check_stop()
     site = Catalog(config).load(plan["site"]).site(plan["site"])
     detail = site.detail(plan["video"])
     line = choose_line(detail, plan["line"])
@@ -599,9 +594,10 @@ def execute(config, plan, folder, output, state, save):
     state["total"] = len(plan["episodes"])
     output.mkdir(parents=True, exist_ok=True)
     for n in plan["episodes"]:
+        check_stop()
         entry = state["episodes"].setdefault(str(n), {})
         attempt_episode(
-            site, config.options, folder, output, plan, line, indexed[n], n, entry, save
+            site, config.options, folder, output, plan, line, indexed[n], n, entry, save, check_stop
         )
     state["status"] = (
         "completed"
@@ -611,7 +607,7 @@ def execute(config, plan, folder, output, state, save):
     save()
 
 
-def attempt_episode(site, options, folder, output, plan, line, episode, n, entry, save):
+def attempt_episode(site, options, folder, output, plan, line, episode, n, entry, save, check_stop):
     scratch = folder / f"episode-{n:03d}"
     scratch.mkdir(exist_ok=True)
     basename = (
@@ -646,6 +642,7 @@ def attempt_episode(site, options, folder, output, plan, line, episode, n, entry
 
         media_http = getattr(site, "media_http", site.http)
         for refresh in range(2):
+            check_stop()
             address, headers = site.play(
                 line, episode, max_height=plan["max_height"]
             )
@@ -659,8 +656,9 @@ def attempt_episode(site, options, folder, output, plan, line, episode, n, entry
                         options["workers"],
                         plan["min_seconds"],
                         plan["max_height"],
-                        strip_ads=plan.get("strip_ads", True),
+                        strip_ads=plan.get("strip_ads_confirmed", False),
                         progress=progress,
+                        check_stop=check_stop,
                     )
                     extension = "mp4"
                 else:
@@ -672,6 +670,7 @@ def attempt_episode(site, options, folder, output, plan, line, episode, n, entry
                         plan["min_seconds"],
                         plan["max_height"],
                         progress,
+                            check_stop=check_stop,
                     )
                 break
             except RefreshNeeded:
@@ -681,6 +680,7 @@ def attempt_episode(site, options, folder, output, plan, line, episode, n, entry
         if path.exists():
             raise Error(f"目标文件已存在 {path.name}")
         verify_tail(candidate, info)
+        check_stop()
         entry.update(
             status="publishing",
             file=str(path),
@@ -702,7 +702,8 @@ def attempt_episode(site, options, folder, output, plan, line, episode, n, entry
         _log(f"E{n:02d} 已验证 {path.name}")
     except StoppedError:
         temporary.unlink(missing_ok=True)
-        entry["status"] = "stopped"
+        if entry.get("status") == "downloading":
+            entry["status"] = "stopped"
         save()
         raise
     except (Error, OSError, ValueError) as exc:

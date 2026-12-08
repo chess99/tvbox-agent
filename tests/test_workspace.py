@@ -86,6 +86,7 @@ class DownloadTests(unittest.TestCase):
         cls.queries = []
         cls.ranges = []
         cls.offline = set()
+        cls.holds = {}
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         cmd = [
             "ffmpeg",
@@ -256,6 +257,10 @@ class DownloadTests(unittest.TestCase):
                 path = parts.path
                 cls.requests[path] += 1
                 cls.queries.append((path, parts.query))
+                if path in cls.holds:
+                    entered, release = cls.holds[path]
+                    entered.set()
+                    release.wait(5)
                 if path in cls.offline:
                     return self.reply(b"not found", "text/plain", 404)
                 if path == "/box.json":
@@ -446,7 +451,7 @@ class DownloadTests(unittest.TestCase):
         deadline = time.monotonic() + 22
         while time.monotonic() < deadline:
             current = self.cli("status", id)
-            if current["status"] in {"completed", "failed", "interrupted"}:
+            if current["status"] in {"completed", "failed", "interrupted", "stopped"}:
                 return current
             time.sleep(0.15)
         self.fail("后台任务在测试时限内没有结束")
@@ -541,6 +546,8 @@ class DownloadTests(unittest.TestCase):
             "probe", "--site", "test/子仓/demo", "--video", "123", "--line", "2"
         )
         sample = probed["samples"][0]
+        self.assertFalse(self.plan()["strip_ads_confirmed"])
+        self.assertTrue(self.plan("--strip-ads")["strip_ads_confirmed"])
         self.assertEqual(sample["discontinuities"], 2)
         self.assertTrue(
             any(c["is_ad_mismatch"] for c in sample["discontinuity_candidates"])
@@ -596,14 +603,19 @@ class DownloadTests(unittest.TestCase):
         self.assertNotIn("ac=detail", t4_queries[-1])
 
         ident = self.plan("--title", "停止测试")["id"]
-        self.offline.add("/episode0.ts")
+        entered, release = threading.Event(), threading.Event()
+        self.holds["/episode0.ts"] = entered, release
         try:
             self.cli("start", ident)
-            time.sleep(0.1)
+            self.assertTrue(entered.wait(5))
             stopped = self.cli("stop", ident)
-            self.assertIn(stopped["status"], {"stopped", "completed", "failed"})
+            self.assertEqual(stopped["status"], "stopping")
         finally:
-            self.offline.discard("/episode0.ts")
+            release.set()
+            self.holds.pop("/episode0.ts", None)
+        self.assertEqual(self.wait(ident)["status"], "stopped")
+        self.cli("retry", ident)
+        self.assertEqual(self.wait(ident)["status"], "completed")
 
     def test_tail_moov_http_inspect_and_sample(self):
         self.assertGreater(len(self.tail_moov), 6 * 1024 * 1024)
@@ -946,24 +958,26 @@ class DashboardAndPublishTests(unittest.TestCase):
                 verify_req = Request(
                     base + f"/api/jobs/{job_id}/verify",
                     data=b'{"hash": true}',
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "Origin": base},
                     method="POST",
                 )
                 with opener.open(verify_req, timeout=5) as r:
                     v_res = json.loads(r.read().decode("utf-8"))
                 self.assertTrue(v_res["complete"])
 
-                evil_req = Request(
-                    base + f"/api/jobs/{job_id}/stop",
-                    data=b"{}",
-                    headers={
-                        "Content-Type": "application/json",
-                        "Origin": "https://evil.example",
-                    },
-                    method="POST",
-                )
+                for headers in ({}, {"Origin": "http://127.0.0.1:80"}):
+                    request = Request(
+                        base + f"/api/jobs/{job_id}/verify", data=b"{}",
+                        headers={"Content-Type": "application/json", **headers},
+                    )
+                    with self.assertRaises(HTTPError) as ctx:
+                        opener.open(request, timeout=5)
+                    self.assertEqual(ctx.exception.code, 403)
+                    ctx.exception.close()
+
+                request = Request(base + "/api/overview", headers={"Host": "other.example"})
                 with self.assertRaises(HTTPError) as ctx:
-                    opener.open(evil_req, timeout=5)
+                    opener.open(request, timeout=5)
                 self.assertEqual(ctx.exception.code, 403)
                 ctx.exception.close()
             finally:

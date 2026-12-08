@@ -6,7 +6,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import signal
 import socket
@@ -14,14 +13,22 @@ import subprocess
 import sys
 import threading
 import time
+from urllib.parse import urlsplit
+import uuid
 import webbrowser
 
 from . import jobs
 from .common import Error, ROOT, read_json, timestamp, write_json
 
 ASSET = Path(__file__).with_name("dashboard.html")
-LOCAL_ORIGIN = re.compile(r"^https?://(?:127\.0\.0\.1|localhost)(?::\d+)?$", re.I)
-LOCAL_HOST = re.compile(r"^(?:127\.0\.0\.1|localhost)(?::\d+)?$", re.I)
+LOOPBACK = {"127.0.0.1", "localhost"}
+
+
+def proxy_summary(value):
+    if value in {"direct", "system"}:
+        return value
+    address = urlsplit(value)
+    return f"{address.scheme}://{address.hostname}" + (f":{address.port}" if address.port else "")
 
 
 def build_overview(config):
@@ -44,7 +51,7 @@ def build_overview(config):
             summary = compact["summary"]
             stats["total_jobs"] += 1
             st = compact["status"]
-            if st in {"running", "starting"}:
+            if st in jobs.ACTIVE:
                 stats["active"] += 1
             elif st == "completed":
                 stats["completed"] += 1
@@ -70,14 +77,14 @@ def build_overview(config):
             )
     rows.sort(
         key=lambda r: (
-            0 if r["status"] in {"running", "starting"} else 1,
+            0 if r["status"] in jobs.ACTIVE else 1,
             -(jobs._parse_iso(r.get("created")) or 0.0),
         )
     )
     return {
         "meta": {
-            "proxy": config.proxy,
-            "media_proxy": config.media_proxy,
+            "proxy": proxy_summary(config.proxy),
+            "media_proxy": proxy_summary(config.media_proxy),
             "output": str(config.output),
             "platform": sys.platform,
         },
@@ -173,14 +180,21 @@ def make_handler(config):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-        def _check_origin(self):
-            origin = self.headers.get("Origin")
-            if origin and not LOCAL_ORIGIN.fullmatch(origin.strip()):
-                self._send(403, {"error": "拒绝非本机来源的写操作请求"})
-                return False
-            host = self.headers.get("Host", "")
-            if host and not LOCAL_HOST.fullmatch(host.strip()):
+        def _check_request(self, write=False):
+            port = self.server.server_address[1]
+            authorities = {f"{host}:{port}" for host in LOOPBACK}
+            if port == 80:
+                authorities |= LOOPBACK
+            hosts = self.headers.get_all("Host", [])
+            host = hosts[0].strip().lower() if len(hosts) == 1 else ""
+            if host not in authorities:
+                self.close_connection = True
                 self._send(403, {"error": "拒绝非本机 Host 请求"})
+                return False
+            origins = self.headers.get_all("Origin", [])
+            if (write or origins) and origins != [f"http://{host}"]:
+                self.close_connection = True
+                self._send(403, {"error": "请求来源与控制台地址不一致"})
                 return False
             return True
 
@@ -191,9 +205,14 @@ def make_handler(config):
             if length > 64 * 1024:
                 raise Error("请求体过大")
             raw = self.rfile.read(length)
-            return json.loads(raw.decode("utf-8"))
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("请求体须为 JSON 对象")
+            return data
 
         def do_GET(self):
+            if not self._check_request():
+                return
             path = self.path.split("?", 1)[0]
             try:
                 if path == "/":
@@ -213,20 +232,23 @@ def make_handler(config):
                 return self._send(500, {"error": str(exc)})
 
         def do_POST(self):
-            if not self._check_origin():
+            self.close_connection = True
+            if not self._check_request(write=True):
                 return
+            if self.headers.get_content_type() != "application/json":
+                return self._send(415, {"error": "请发送 JSON 请求"})
             path = self.path.split("?", 1)[0]
             parts = [p for p in path.split("/") if p]
             if len(parts) != 4 or parts[0] != "api" or parts[1] != "jobs":
                 return self._send(404, {"error": "接口不存在"})
             ident, action = parts[2], parts[3]
             try:
+                body = self._read_json_body()
                 if action == "stop":
                     return self._send(200, jobs.stop(config, ident))
                 if action == "retry":
                     return self._send(200, jobs.start(config, ident))
                 if action == "verify":
-                    body = self._read_json_body()
                     folder = jobs.work_dir(config, ident)
                     return self._send(200, jobs.audit(folder, bool(body.get("hash"))))
                 if action == "open":
@@ -270,11 +292,16 @@ def make_handler(config):
                         break
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
+            finally:
+                self.close_connection = True
 
     return Handler
 
 
 def create_server(config, host="127.0.0.1", port=8765, fallback_free_port=True):
+    if host not in LOOPBACK:
+        raise Error("Web 控制台只支持本机地址 127.0.0.1")
+    host = "127.0.0.1"
     handler = make_handler(config)
     try:
         return DashboardServer((host, port), handler, config)
@@ -287,6 +314,16 @@ def create_server(config, host="127.0.0.1", port=8765, fallback_free_port=True):
 def _ui_paths(config):
     root = jobs.state_root(config)
     return root / "ui.json", root / "ui.lock", root / "ui.log"
+
+
+def _serving(config):
+    return jobs.lock(jobs.state_root(config) / "ui-serving.lock")
+
+
+def _stop_request(config, instance):
+    if uuid.UUID(instance).hex != instance:
+        raise ValueError("Web 控制台实例标识无效")
+    return jobs.state_root(config) / f"ui-stop-{instance}"
 
 
 def _port_open(host, port):
@@ -305,54 +342,67 @@ def ui_status(config):
         info = read_json(info_file)
     except (OSError, ValueError):
         return {"status": "stopped"}
-    pid = info.get("pid")
-    host = info.get("host", "127.0.0.1")
-    port = info.get("port")
-    if jobs.process_alive(pid) and type(port) is int and _port_open(host, port):
-        return {"status": "running", **info}
-    return {"status": "stopped"}
+    if not info.get("instance"):
+        host, port = info.get("host"), info.get("port")
+        if host in LOOPBACK and type(port) is int and _port_open(host, port):
+            return {**info, "status": "legacy"}
+        return {"status": "stopped"}
+    try:
+        stop = _stop_request(config, info["instance"])
+        with _serving(config):
+            return {"status": "stopped"}
+    except Error:
+        return {**info, "status": "stopping" if stop.is_file() else "running"}
+    except (TypeError, ValueError):
+        return {"status": "stopped"}
 
 
 def ui_run_foreground(config, host="127.0.0.1", port=8765, open_browser=False):
-    info_file, _, _ = _ui_paths(config)
-    server = create_server(config, host, port, fallback_free_port=True)
-    bound_host, bound_port = server.server_address[:2]
-    url = f"http://{bound_host}:{bound_port}"
-    write_json(
-        info_file,
-        {
-            "pid": os.getpid(),
-            "host": bound_host,
-            "port": bound_port,
-            "url": url,
-            "started_at": timestamp(),
-        },
-    )
+    if ui_status(config)["status"] == "legacy":
+        raise Error("旧版控制台仍在运行，请结束旧进程后启动新版")
+    with _serving(config):
+        info_file, _, _ = _ui_paths(config)
+        instance = uuid.uuid4().hex
+        stop = _stop_request(config, instance)
+        server = create_server(config, host, port, fallback_free_port=True)
+        bound_host, bound_port = server.server_address[:2]
+        url = f"http://{bound_host}:{bound_port}"
 
-    def handle_signal(signum, frame):
-        server.stop_event.set()
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        def monitor():
+            while not server.stop_event.wait(0.2):
+                if stop.is_file():
+                    server.shutdown()
+                    return
 
-    if threading.current_thread() is threading.main_thread():
-        signal.signal(signal.SIGTERM, handle_signal)
-        signal.signal(signal.SIGINT, handle_signal)
+        def handle_signal(signum, frame):
+            stop.touch(exist_ok=True)
 
-    if open_browser:
-        threading.Timer(0.25, lambda: webbrowser.open(url)).start()
-    print(f"TVBox Web 控制台已启动: {url}", flush=True)
-    try:
-        server.serve_forever(poll_interval=0.4)
-    finally:
-        server.server_close()
-        info_file.unlink(missing_ok=True)
+        try:
+            if threading.current_thread() is threading.main_thread():
+                signal.signal(signal.SIGTERM, handle_signal)
+                signal.signal(signal.SIGINT, handle_signal)
+            write_json(info_file, {"pid": os.getpid(), "host": bound_host, "port": bound_port,
+                                   "url": url, "instance": instance, "started_at": timestamp()})
+            threading.Thread(target=monitor, daemon=True).start()
+            if open_browser:
+                threading.Timer(0.25, lambda: webbrowser.open(url)).start()
+            print(f"TVBox Web 控制台已启动: {url}", flush=True)
+            server.serve_forever(poll_interval=0.4)
+        finally:
+            server.stop_event.set()
+            server.server_close()
+            info_file.unlink(missing_ok=True)
+            stop.unlink(missing_ok=True)
 
 
 def ui_start_daemon(config, host="127.0.0.1", port=8765, open_browser=False):
     info_file, lock_file, log_file = _ui_paths(config)
     with jobs.lock(lock_file, wait=True):
         current = ui_status(config)
-        if current["status"] == "running":
-            if open_browser:
+        if current["status"] == "legacy":
+            raise Error("旧版控制台仍在运行，请结束旧进程后启动新版")
+        if current["status"] in {"running", "stopping"}:
+            if open_browser and current["status"] == "running":
                 webbrowser.open(current["url"])
             return current
         info_file.unlink(missing_ok=True)
@@ -375,34 +425,31 @@ def ui_start_daemon(config, host="127.0.0.1", port=8765, open_browser=False):
                 stderr=log,
                 start_new_session=True,
             )
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
-        current = ui_status(config)
-        if current["status"] == "running" and current.get("pid") == process.pid:
-            if open_browser:
-                webbrowser.open(current["url"])
-            return current
-        if not jobs.process_alive(process.pid):
-            break
-        time.sleep(0.08)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            current = ui_status(config)
+            if current["status"] == "running" and current.get("pid") == process.pid:
+                if open_browser:
+                    webbrowser.open(current["url"])
+                return current
+            if process.poll() is not None:
+                break
+            time.sleep(0.08)
     raise Error("Web 控制台启动失败，请检查 ui.log")
 
 
 def ui_stop_daemon(config):
-    info_file, lock_file, _ = _ui_paths(config)
+    _, lock_file, _ = _ui_paths(config)
     with jobs.lock(lock_file, wait=True):
         current = ui_status(config)
-        pid = current.get("pid")
-        if current["status"] == "running" and pid:
-            try:
-                os.killpg(pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+        if current["status"] == "legacy":
+            raise Error("旧版控制台需要从原启动环境结束")
+        if current["status"] in {"running", "stopping"}:
+            _stop_request(config, current["instance"]).touch(exist_ok=True)
             deadline = time.monotonic() + 2.5
-            while time.monotonic() < deadline and jobs.process_alive(pid):
+            while time.monotonic() < deadline:
+                current = ui_status(config)
+                if current["status"] != "stopping":
+                    break
                 time.sleep(0.08)
-        info_file.unlink(missing_ok=True)
-    return {"status": "stopped"}
+        return current

@@ -10,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 import time
@@ -646,7 +645,8 @@ def inspect_file(http, address, headers):
     return result
 
 
-def fetch_part(http, root, part, headers, directory):
+def fetch_part(http, root, part, headers, directory, check_stop=lambda: None):
+    check_stop()
     path = directory / part.name
     if path.is_file() and path.stat().st_size > 0:
         return path.stat().st_size
@@ -657,6 +657,7 @@ def fetch_part(http, root, part, headers, directory):
         scoped["Range"] = f"bytes={start}-{end}"
 
     def copy():
+        check_stop()
         with http.open(part.url, scoped) as response:
             if "text/html" in response.headers.get("Content-Type", ""):
                 raise Error("分片链接返回网页")
@@ -674,7 +675,12 @@ def fetch_part(http, root, part, headers, directory):
                     raise Error("服务器没有返回所需的分片字节范围")
                 length = end - start + 1
             with temp.open("wb") as output:
-                shutil.copyfileobj(response, output, 256 * 1024)
+                while True:
+                    check_stop()
+                    data = response.read(256 * 1024)
+                    if not data:
+                        break
+                    output.write(data)
             actual = temp.stat().st_size
             if not actual or length is not None and actual != length:
                 raise IncompleteRead(b"", (length or 1) - actual)
@@ -692,14 +698,17 @@ def download_hls(
     workers,
     minimum,
     max_height=0,
-    strip_ads=True,
+    strip_ads=False,
     progress=lambda **kw: None,
+    *,
+    check_stop=lambda: None,
 ):
+    check_stop()
     playlist = hls(http, address, headers, max_height)
     ad_indices = set()
     stripped_segments = 0
     stripped_seconds = 0.0
-    if strip_ads and len(playlist.sections) > 1:
+    if strip_ads and len(playlist.sections) > 1 and "#EXT-X-KEY:" not in playlist.content:
         ad_indices, _ = find_ad_sections(http, address, headers, playlist)
         if ad_indices:
             stripped_segments = sum(
@@ -720,7 +729,7 @@ def download_hls(
     total_bytes = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
         tasks = [
-            pool.submit(fetch_part, http, address, part, headers, directory)
+            pool.submit(fetch_part, http, address, part, headers, directory, check_stop)
             for part in parts
         ]
         try:
@@ -740,6 +749,7 @@ def download_hls(
             for task in tasks:
                 task.cancel()
             raise
+    check_stop()
     output = directory / "video.mp4"
     run_media(
         [
@@ -774,13 +784,15 @@ def download_hls(
 
 
 def download_file(
-    http, address, headers, directory, minimum, max_height=0, progress=lambda **kw: None
+    http, address, headers, directory, minimum, max_height=0, progress=lambda **kw: None,
+    *, check_stop=lambda: None,
 ):
     partial = directory / "media.part"
     state = directory / "file-resume.json"
     identity = hashlib.sha256(address.encode()).hexdigest()
 
     def fetch():
+        check_stop()
         previous = read_json(state) if state.exists() else {}
         offset = partial.stat().st_size if partial.exists() else 0
         scoped = dict(headers)
@@ -827,6 +839,7 @@ def download_file(
             )
             with partial.open("ab" if offset else "wb") as output:
                 while True:
+                    check_stop()
                     data = response.read(1024 * 1024)
                     if not data:
                         break
@@ -851,6 +864,7 @@ def download_file(
         and saved.get("total") == partial.stat().st_size
     ):
         http.retry(address, fetch)
+    check_stop()
     media = validate(partial, None, minimum, max_height)
     suffix = urlsplit(address).path.rpartition(".")[2].lower()
     if suffix not in {"mp4", "mkv", "webm", "ts", "mov", "avi", "m4v"}:

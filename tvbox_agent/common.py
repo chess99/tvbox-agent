@@ -107,7 +107,6 @@ class Config:
             attempts=5,
             timeout=20,
             max_height=0,
-            strip_ads=True,
             cache_ttl=600,
             notify=True,
         )
@@ -117,11 +116,10 @@ class Config:
             if type(value) is not int or value < lower:
                 raise Error(f"download.{key} 必须是大于等于 {lower} 的整数")
             settings[key] = value
-        for flag in ("strip_ads", "notify"):
-            val = raw.get(flag, settings[flag])
-            if type(val) is not bool:
-                raise Error(f"download.{flag} 必须是布尔值")
-            settings[flag] = val
+        notify = raw.get("notify", settings["notify"])
+        if type(notify) is not bool:
+            raise Error("download.notify 必须是布尔值")
+        settings["notify"] = notify
         return settings
 
     @property
